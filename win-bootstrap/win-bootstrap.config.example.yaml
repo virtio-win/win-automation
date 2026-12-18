@@ -525,6 +525,24 @@ root_ca:
     # cert_secret_id: 00000000-0000-0000-0000-000000000000
 
 # ----------------------------------------------------------------------------
+# driver_test_signer (optional, dedicated debug VM only)
+# ----------------------------------------------------------------------------
+# driver_test_signer:
+#   enable: true
+#   expected_thumbprint: '0123456789ABCDEF0123456789ABCDEF01234567'
+#   certificate_der_base64: 'REPLACE_WITH_BASE64_OF_PUBLIC_DER_CER'
+#   # PowerShell: [Convert]::ToBase64String([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath .\driver-test.cer).ProviderPath))
+#   # Alternatively, replace certificate_der_base64 with exactly one source:
+#   # certificate_path: C:\Lab\driver-test.cer
+#   # certificate_secret:
+#   #   source: bw
+#   #   path: LAB/Example public signer
+#   #   field: notes  # contains the public certificate as single-line Base64
+# Trusts this public certificate in LocalMachine\Root and TrustedPublisher.
+# Do not include a PFX, password or certificate URL. This step alone
+# does not change TESTSIGNING or request a reboot.
+
+# ----------------------------------------------------------------------------
 # apps
 # ----------------------------------------------------------------------------
 # Apps to install via winget. scope defaults to "machine" if omitted.

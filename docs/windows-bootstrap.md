@@ -118,6 +118,7 @@ The private config token (`BOOTSTRAP_CONFIG_TOKEN`) and Bitwarden credentials (`
   - [General](#general) — format, source resolution, secrets, `disabled: true`
   - [`disable_pwsh_execution_policy`](#disable_pwsh_execution_policy) — allow running local PowerShell scripts
   - [`root_ca`](#root_ca) — install trusted root CA certificates
+  - [`driver_test_signer`](#driver_test_signer) — trust a pinned public test signer on a debug VM
   - [`recovery_partition`](#recovery_partition) — delete recovery partition, extend system drive
   - [`disable_vbs`](#disable_vbs) — disable Virtualization-Based Security
   - [`remove_onedrive`](#remove_onedrive) — uninstall OneDrive
@@ -190,6 +191,10 @@ Every capability below is opt-in via its config key, and can also be selectively
   certificates into `Cert:\LocalMachine\Root`.
   - Tag: `root_ca`
   - Config: [`root_ca`](#root_ca)
+- **Trust a pinned public driver test signer** — optional, for dedicated
+  debug VMs; verifies and adds the public certificate to `LocalMachine\Root`
+  and `LocalMachine\TrustedPublisher`. Does not change test-signing boot mode.
+  - Tag and config: [`driver_test_signer`](#driver_test_signer)
 - **Remove the recovery partition and extend the system drive** —
   deletes the Windows Recovery partition (destructive, confirmation-gated unless `-Quiet`) and optionally grows the system drive into the freed space.
   - Tag: `recovery_partition`
@@ -363,6 +368,7 @@ Matching is case-insensitive.
 |---|---|
 | `execution_policy` | [`disable_pwsh_execution_policy`](#disable_pwsh_execution_policy) |
 | `root_ca` | [`root_ca`](#root_ca) |
+| `driver_test_signer` | [`driver_test_signer`](#driver_test_signer) |
 | `recovery_partition` | [`recovery_partition`](#recovery_partition) |
 | `vbs` | [`disable_vbs`](#disable_vbs) |
 | `onedrive` | [`remove_onedrive`](#remove_onedrive) |
@@ -419,6 +425,7 @@ Exactly one source must be set per field — the script errors out up front if z
 | Config field family | Inline | `_path` | `_url` | `_secret` | `_secret_id` | Also supports |
 |---|---|---|---|---|---|---|
 | [`root_ca[].cert`](#root_ca) | `cert` | `cert_path` | `cert_url` | `cert_secret` | `cert_secret_id` | — |
+| [`driver_test_signer`](#driver_test_signer) | `certificate_der_base64` | `certificate_path` | — | `certificate_secret` | `certificate_secret_id` | Required thumbprint pin |
 | [`ssh_server.host_keys[].private_key`](#ssh_server) | `private_key` | `private_key_path` | `private_key_url` | `private_key_secret` | `private_key_secret_id` | — |
 | [`local_users[].password`](#local_users) | `password` | `password_path` | `password_url` | `password_secret` | `password_secret_id` | `generate: true`, `ask: true` |
 | [`kernel_debugging.network.key`](#kernel_debugging) | `key` | `key_path` | `key_url` | `key_secret` | `key_secret_id` | `generate: true` |
@@ -570,6 +577,71 @@ A list — install any number of root CA certificates into `Cert:\LocalMachine\R
 | `cert_url` | — | URL to fetch the certificate from. |
 | `cert_secret` | — | Structured Bitwarden secret map (`bw` or `bws`, see [Secrets](#secrets)). |
 | `cert_secret_id` | — | Bitwarden Secrets Manager secret ID (needs `secret_manager: bws`, see [Secrets](#secrets)). |
+
+### `driver_test_signer`
+
+```yaml
+driver_test_signer:
+  enable: true
+  expected_thumbprint: '0123456789ABCDEF0123456789ABCDEF01234567'
+  certificate_der_base64: 'REPLACE_WITH_BASE64_OF_PUBLIC_DER_CER'
+```
+
+This block is off unless explicitly enabled. Enable it only in a dedicated
+debug VM configuration. It applies to the local Windows installation running
+bootstrap and does not depend on the current computer name or a pending rename.
+Do not put this block in a shared golden-image configuration or use it for an
+enterprise CA.
+
+Specify exactly one source:
+
+| Field | Source |
+|---|---|
+| `certificate_der_base64` | Inline single-line Base64 of the public DER `.cer`. |
+| `certificate_path` | Local public DER `.cer`; a relative path is resolved from the local config directory, or from the working directory for a config URL. |
+| `certificate_secret` | Structured `bw`/`bws` reference holding the same Base64 as text. For example, `source: bw`, `path: LAB/Example public signer`, `field: notes` (as a YAML map). |
+| `certificate_secret_id` | Bitwarden Secrets Manager ID containing Base64; requires top-level `secret_manager: bws`. |
+
+#### Start with a public `.cer` file
+
+Use the public DER `driver-test.cer` exported by the signing workflow. If
+the file is already on the bootstrap target, set `certificate_path` and skip
+conversion. If it is a Bitwarden attachment, download the **public `.cer`**
+first; `certificate_secret` reads a text field, not an attachment.
+
+To embed the file in YAML or a Bitwarden text field, run this in PowerShell
+wherever you have the file. It only reads the file; it does not import trust:
+
+```powershell
+$cer = (Resolve-Path -LiteralPath .\driver-test.cer).ProviderPath
+$bytes = [System.IO.File]::ReadAllBytes($cer)
+[Convert]::ToBase64String($bytes)
+```
+
+Copy the entire **single-line output** into `certificate_der_base64`, or into
+the Bitwarden text field referenced by `certificate_secret`. The Base64 output
+is the certificate itself, not its thumbprint. For `expected_thumbprint`, use
+the `Thumbprint` reported when you created the signer, or the pin from your
+reviewed lab records. Do not derive the expected pin from an untrusted copy.
+
+Every source must resolve to one public DER certificate (up
+to 64 KiB); PFX, private material, certificate URLs and direct Bitwarden
+attachment downloads are not supported by this step. `-ValidateConfig` does
+not read a `.cer` file or contact Bitwarden. `-ResolveSecretsTo` reads and
+validates the selected source and writes only the normalized inline certificate
+for this block, so the target can still receive just the standalone bootstrap
+and YAML without the vault or a separate certificate file.
+
+Use `-Only driver_test_signer -Verify` to check the two existing stores
+without changing them. A vault-backed source uses the existing Bitwarden
+resolver; use `-ResolveSecretsTo` on the controller if the target must avoid
+vault access. A missing entry reports `NOT APPLIED`. After approval,
+use `-Only driver_test_signer -NoReboot` to add only missing entries and
+verify their presence. This step does not set BCD, install a driver, or itself
+request a reboot. Any `TESTSIGNING` change remains a separate operator action.
+Newly added entries are recorded for the
+[managed removal script](../driver-signing/README.md#remove-managed-public-trust).
+Bootstrap does not claim ownership of pre-existing trust entries.
 
 ### `recovery_partition`
 

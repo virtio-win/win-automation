@@ -169,7 +169,7 @@
     -Skip apps). Comma-separate for more than one. Mutually exclusive
     with -Only.
 
-    Tags (used by both -Only and -Skip): execution_policy, root_ca,
+    Tags (used by both -Only and -Skip): execution_policy, root_ca, driver_test_signer,
     recovery_partition, vbs, onedrive, teams, outlook, defender, uac, apps,
     powershell7, windows_terminal, ssh, winssh_agent, computer_name,
     firewall, smb, local_users, first_login, sudo, crash_dump,
@@ -447,7 +447,7 @@ function Invoke-WithoutBootstrapTranscript {
 # ----------------------------------------------------------------------------
 
 $script:KnownStepTags = @(
-    'execution_policy', 'root_ca', 'recovery_partition', 'vbs', 'onedrive',
+    'execution_policy', 'root_ca', 'driver_test_signer', 'recovery_partition', 'vbs', 'onedrive',
     'teams', 'outlook', 'defender', 'uac', 'apps', 'powershell7',
     'windows_terminal', 'ssh', 'winssh_agent', 'computer_name', 'firewall',
     'smb', 'local_users', 'first_login', 'sudo', 'crash_dump',
@@ -1023,6 +1023,9 @@ function Get-SecretFieldTags {
     if ($Path -like 'root_ca*') {
         return @('root_ca')
     }
+    if ($Path -like 'driver_test_signer.*') {
+        return @('driver_test_signer')
+    }
     if ($Path -like 'ssh_server*') {
         return @('ssh')
     }
@@ -1035,15 +1038,262 @@ function Get-SecretFieldTags {
     return @()
 }
 
-# Statically validates an entire parsed config against the rules every step
-# already enforces at runtime (required fields, enum values, mutual
-# exclusivity) - no machine-state inspection, no network/registry/file
-# access beyond the config text itself already in memory. This is the
-# single source of truth both -ValidateConfig (works on any machine, no
-# elevation) and the real-run pre-flight gate (Assert-ConfigNoConflicts,
-# below) call into - kept as one function specifically so it can never
-# drift from what the steps themselves accept, the same failure mode that
-# retired this project's old standalone verify-bootstrap.ps1.
+# Canonical sources and synchronization script are under driver-signing/internal/.
+# BEGIN GENERATED DRIVER TEST CERTIFICATE HELPERS
+function Assert-DriverTestCertificate {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,
+        [string] $ExpectedThumbprint,
+        [switch] $AllowOutsideValidity
+    )
+
+    if ($ExpectedThumbprint -and $Certificate.Thumbprint -ine $ExpectedThumbprint) {
+        throw 'Certificate thumbprint does not match the expected test identity.'
+    }
+    $now = [DateTime]::UtcNow
+    # Removal may retire an expired identity. Signing and trust import may not.
+    if (-not $AllowOutsideValidity -and
+        ($now -lt $Certificate.NotBefore.ToUniversalTime() -or $now -ge $Certificate.NotAfter.ToUniversalTime())) {
+        throw 'The test certificate is not currently valid.'
+    }
+    if ([Convert]::ToBase64String($Certificate.SubjectName.RawData) -cne
+        [Convert]::ToBase64String($Certificate.IssuerName.RawData)) {
+        throw 'Only a standalone, self-issued lab test certificate is supported by this installer.'
+    }
+    $ca = @($Certificate.Extensions | Where-Object {
+        $_ -is [System.Security.Cryptography.X509Certificates.X509BasicConstraintsExtension] -and
+        $_.CertificateAuthority
+    })
+    $signingEku = @($Certificate.Extensions | Where-Object {
+        $_ -is [System.Security.Cryptography.X509Certificates.X509EnhancedKeyUsageExtension]
+    } | ForEach-Object { $_.EnhancedKeyUsages } | Where-Object { $_.Value -eq '1.3.6.1.5.5.7.3.3' })
+    if ($ca.Count -ne 0 -or $signingEku.Count -eq 0) {
+        throw 'A non-CA lab test certificate with the Code Signing EKU is required.'
+    }
+}
+
+function ConvertTo-DriverTestPublicCertificate {
+    param(
+        [Parameter(Mandatory = $true)] [byte[]] $Bytes,
+        [ValidatePattern('\A[0-9A-Fa-f]{40}\z')] [string] $ExpectedThumbprint
+    )
+
+    if ($Bytes.Length -gt 65536) { throw 'The public DER certificate exceeds 64 KiB.' }
+    try { $type = [System.Security.Cryptography.X509Certificates.X509Certificate2]::GetCertContentType($Bytes) }
+    catch { throw 'The input is not a supported public DER certificate.' }
+    if ($type -ne [System.Security.Cryptography.X509Certificates.X509ContentType]::Cert) {
+        throw 'Only one public DER certificate is supported; private key containers are refused.'
+    }
+    $certificate = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Bytes)
+    try {
+        if ($certificate.HasPrivateKey -or [Convert]::ToBase64String($certificate.RawData) -cne
+            [Convert]::ToBase64String($Bytes)) {
+            throw 'Only one public DER certificate is supported.'
+        }
+        Assert-DriverTestCertificate -Certificate $certificate -ExpectedThumbprint $ExpectedThumbprint
+        return $certificate
+    } catch {
+        $certificate.Dispose()
+        throw
+    }
+}
+
+function Test-ExactDriverTestCertificate {
+    param($Store, $Certificate)
+    $encoded = [Convert]::ToBase64String($Certificate.RawData)
+    foreach ($item in $Store.Certificates) {
+        if ($item.Thumbprint -ieq $Certificate.Thumbprint -and
+            [Convert]::ToBase64String($item.RawData) -ceq $encoded) {
+            return $true
+        }
+    }
+    return $false
+}
+
+function Get-DriverTestPublicCertificateDigest {
+    param([System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate)
+    $sha256 = [System.Security.Cryptography.SHA256]::Create()
+    try { return [BitConverter]::ToString($sha256.ComputeHash($Certificate.RawData)).Replace('-', '') }
+    finally { $sha256.Dispose() }
+}
+
+function Open-DriverTestTrustReceiptKey {
+    param(
+        [ValidateSet('CurrentUser', 'LocalMachine')] [string] $Location,
+        [ValidateSet('TrustedPublisher', 'Root')] [string] $StoreName,
+        [switch] $Create,
+        [switch] $Writable
+    )
+    $hive = [Microsoft.Win32.RegistryHive] $Location
+    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Registry64)
+    try {
+        $path = "SOFTWARE\virtio-win\win-automation\DriverTestSignerTrust\$StoreName"
+        if ($Create) { return $base.CreateSubKey($path) }
+        return $base.OpenSubKey($path, $Writable.IsPresent)
+    } finally { $base.Dispose() }
+}
+
+function New-DriverTestTrustStore {
+    param([string] $StoreName, [System.Security.Cryptography.X509Certificates.StoreLocation] $Location)
+    [System.Security.Cryptography.X509Certificates.X509Store]::new($StoreName, $Location)
+}
+
+function Invoke-DriverTestPublicTrust {
+    param(
+        [Parameter(Mandatory = $true)] [System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate,
+        [Parameter(Mandatory = $true)] [System.Security.Cryptography.X509Certificates.StoreLocation] $Location,
+        [switch] $Install
+    )
+
+    if ($Certificate.HasPrivateKey) { throw 'Private keys must not be used by the trust installer.' }
+    $stores = @('TrustedPublisher', 'Root')
+    $missing = @()
+    $added = @()
+    $readExisting = [System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly -bor
+        [System.Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly
+    foreach ($name in $stores) {
+        $store = New-DriverTestTrustStore -StoreName $name -Location $Location
+        try {
+            try {
+                $store.Open($readExisting)
+                if (Test-ExactDriverTestCertificate $store $Certificate) { continue }
+            } catch {
+                # A read must not create a missing store, including in -Verify.
+                if ($_.Exception.GetBaseException().HResult.ToString('X8') -notin @('80070002', '80092004')) { throw }
+            } finally { $store.Close() }
+
+            if (-not $Install) {
+                $missing += $name
+                continue
+            }
+            $receiptKey = $null
+            try {
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                if (-not (Test-ExactDriverTestCertificate $store $Certificate)) {
+                    # Pre-existing entries never gain an ownership receipt.
+                    $receiptKey = Open-DriverTestTrustReceiptKey -Location $Location -StoreName $name -Create
+                    if (-not $receiptKey) { throw 'Could not open the managed trust receipt store.' }
+                    $store.Add($Certificate)
+                    if (-not (Test-ExactDriverTestCertificate $store $Certificate)) {
+                        throw 'Could not verify the exact public certificate after import.'
+                    }
+                    $thumbprint = $Certificate.Thumbprint.ToUpperInvariant()
+                    $digest = Get-DriverTestPublicCertificateDigest $Certificate
+                    $receiptKey.SetValue($thumbprint, $digest, [Microsoft.Win32.RegistryValueKind]::String)
+                    if ($receiptKey.GetValue($thumbprint) -cne $digest) {
+                        throw 'The certificate was imported but the ownership receipt could not be verified.'
+                    }
+                    $added += $name
+                }
+            } finally {
+                if ($receiptKey) { $receiptKey.Dispose() }
+                $store.Close()
+            }
+        } catch {
+            throw "Could not verify or install trust in $Location\$name. Inspect both expected stores for the pinned thumbprint before retrying. $($_.Exception.Message)"
+        }
+    }
+    [pscustomobject]@{
+        RequiredStores = $stores
+        MissingStores = $missing
+        AddedStores = $added
+        Verified = $missing.Count -eq 0
+    }
+}
+# END GENERATED DRIVER TEST CERTIFICATE HELPERS
+
+function Get-BootstrapDriverTestSignerConfig {
+    param($Config)
+    if ($Config -isnot [System.Collections.IDictionary] -or -not $Config.Contains('driver_test_signer')) { return }
+    $entry = $Config['driver_test_signer']
+    if ($entry -isnot [System.Collections.IDictionary] -or $entry['enable'] -isnot [bool]) {
+        throw "'driver_test_signer' must be a map with explicit boolean 'enable'."
+    }
+    $sourceKeys = @('certificate_der_base64', 'certificate_path', 'certificate_secret', 'certificate_secret_id')
+    foreach ($key in $entry.Keys) {
+        if ($key -notin (@('enable', 'expected_thumbprint') + $sourceKeys)) {
+            throw "'driver_test_signer' contains an unsupported field; only public DER certificate input is permitted."
+        }
+    }
+    if (-not $entry['enable']) { return }
+    $thumbprint = $entry['expected_thumbprint']
+    if ($thumbprint -isnot [string] -or $thumbprint -notmatch '\A[0-9A-Fa-f]{40}\z') {
+        throw "'driver_test_signer.expected_thumbprint' must contain exactly 40 hexadecimal digits."
+    }
+    $sources = @($sourceKeys | Where-Object { $entry.Contains($_) })
+    if ($sources.Count -ne 1) {
+        throw "'driver_test_signer' requires exactly one certificate source: $($sourceKeys -join ', ')."
+    }
+    $key = $sources[0]
+    $value = $entry[$key]
+    if ($key -eq 'certificate_secret') {
+        if ($value -isnot [System.Collections.IDictionary]) { throw "'driver_test_signer.certificate_secret' must be a secret reference map." }
+    } elseif ($value -isnot [string] -or [string]::IsNullOrWhiteSpace($value)) {
+        throw "'driver_test_signer.$key' must be a non-empty string."
+    }
+    if ($key -eq 'certificate_path' -and [IO.Path]::GetExtension($value) -ine '.cer') {
+        throw "'driver_test_signer.certificate_path' must refer to a public .cer file."
+    }
+    return [pscustomobject]@{ Thumbprint = $thumbprint; SourceKey = $key; SourceValue = $value }
+}
+
+function ConvertFrom-DriverTestSignerBase64 {
+    param($Base64)
+    if ($Base64 -isnot [string] -or $Base64.Length -gt 87384 -or $Base64 -notmatch '\A[A-Za-z0-9+/]+={0,2}\z') {
+        throw 'The driver test signer value must encode one public DER .cer as single-line base64.'
+    }
+    try { $bytes = [Convert]::FromBase64String($base64) }
+    catch { throw 'The driver test signer value is not valid base64.' }
+    return ,$bytes
+}
+
+function Resolve-BootstrapDriverTestSigner {
+    param([Parameter(Mandatory = $true)] $Signer)
+    $value = $Signer.SourceValue
+    switch ($Signer.SourceKey) {
+        'certificate_path' {
+            $baseDir = if ($script:ResolvedConfigSource -and $script:ResolvedConfigSource.Kind -eq 'Path') {
+                Split-Path -Parent ([IO.Path]::GetFullPath($script:ResolvedConfigSource.Value))
+            } else { (Get-Location).Path }
+            $path = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $baseDir $value }
+            $file = Get-Item -LiteralPath $path -ErrorAction Stop
+            if ($file -isnot [IO.FileInfo] -or ($file.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+                throw 'The driver test signer path must select a regular .cer file.'
+            }
+            $stream = [IO.File]::Open($file.FullName, [IO.FileMode]::Open, [IO.FileAccess]::Read, [IO.FileShare]::Read)
+            try {
+                if ($stream.Length -le 0 -or $stream.Length -gt 65536) { throw 'The public .cer must be between 1 byte and 64 KiB.' }
+                $reader = [IO.BinaryReader]::new($stream)
+                try { $bytes = $reader.ReadBytes([int]$stream.Length) } finally { $reader.Dispose() }
+            } finally { $stream.Dispose() }
+        }
+        'certificate_der_base64' { $bytes = ConvertFrom-DriverTestSignerBase64 $value }
+        default {
+            try {
+                $text = if ($Signer.SourceKey -eq 'certificate_secret_id') {
+                    Resolve-SecretSpecValue -SecretIdValue $value -Description 'driver_test_signer'
+                } else {
+                    Resolve-SecretSpecValue -SecretSpec $value -Description 'driver_test_signer'
+                }
+            } catch { throw 'Could not resolve the configured public driver test signer from Bitwarden.' }
+            if ($text -is [string]) { $text = $text.Trim() }
+            $bytes = ConvertFrom-DriverTestSignerBase64 $text
+        }
+    }
+    ConvertTo-DriverTestPublicCertificate -Bytes $bytes -ExpectedThumbprint $Signer.Thumbprint
+}
+
+function Invoke-BootstrapDriverTestSigner {
+    param([Parameter(Mandatory = $true)] $Signer, [switch] $Install)
+    $certificate = Resolve-BootstrapDriverTestSigner -Signer $Signer
+    try {
+        Invoke-DriverTestPublicTrust -Certificate $certificate -Location LocalMachine -Install:$Install
+    } finally { $certificate.Dispose() }
+}
+
+# Shared by standalone -ValidateConfig and the real-run preflight. Checks
+# the parsed config without querying or modifying target machine state.
 function Test-BootstrapConfig {
     param(
         $Config,
@@ -1160,6 +1410,16 @@ function Test-BootstrapConfig {
             cert_secret_id  = Get-ConfigValue $entry @('cert_secret_id')
             cert_secret     = Get-ConfigValue $entry @('cert_secret')
         }
+    }
+
+    try {
+        $testSigner = Get-BootstrapDriverTestSignerConfig -Config $Config
+        if ($testSigner -and $testSigner.SourceKey -eq 'certificate_der_base64') {
+            $testCertificate = Resolve-BootstrapDriverTestSigner -Signer $testSigner
+            $testCertificate.Dispose()
+        }
+    } catch {
+        $problems.Add("Driver test signer: $($_.Exception.Message)")
     }
 
     # defender_exclusions
@@ -4015,6 +4275,20 @@ if ($ResolveSecretsTo) {
     }
 
     try {
+        # Normalize this binary resource before the generic text-only resolver.
+        if ($Config.Contains('driver_test_signer')) {
+            $signer = Get-BootstrapDriverTestSignerConfig -Config $Config
+            if ($signer) {
+                $certificate = Resolve-BootstrapDriverTestSigner -Signer $signer
+                try {
+                    $Config['driver_test_signer'] = [ordered]@{
+                        enable = $true
+                        expected_thumbprint = $signer.Thumbprint
+                        certificate_der_base64 = [Convert]::ToBase64String($certificate.RawData)
+                    }
+                } finally { $certificate.Dispose() }
+            } else { $Config['driver_test_signer'] = [ordered]@{ enable = $false } }
+        }
         Resolve-TreeSecretsAndLocalPaths -Node $Config
         if ($Config.Contains('secret_manager')) {
             $Config.Remove('secret_manager')
@@ -4201,7 +4475,10 @@ if ($ShredConfig) {
 if (-not $script:VerifyMode) {
     $allSecretFieldsForPreflight = Find-ConfigSecretIdFields -Node $Config
     $reachableSecretFieldsForPreflight = @($allSecretFieldsForPreflight |
-        Where-Object { Test-TagActive -Tag (Get-SecretFieldTags -Path $_.Path) })
+        Where-Object {
+            # The signer step resolves and verifies its own pinned resource once.
+            $_.Path -notlike 'driver_test_signer.*' -and (Test-TagActive -Tag (Get-SecretFieldTags -Path $_.Path))
+        })
     if ($reachableSecretFieldsForPreflight.Count -gt 0) {
         Write-Host "Verifying secret manager access ($($reachableSecretFieldsForPreflight.Count) secret(s) reachable by this run)..." -ForegroundColor Cyan
         foreach ($sf in $reachableSecretFieldsForPreflight) {
@@ -4626,6 +4903,23 @@ else {
             }
         }
     }
+}
+
+# ----------------------------------------------------------------------------
+# 6b. Trust a pinned public driver test certificate when explicitly enabled.
+# ----------------------------------------------------------------------------
+
+$driverTestSigner = Get-BootstrapDriverTestSignerConfig -Config $Config
+$driverTestSignerSkip = if (-not $driverTestSigner) { 'driver_test_signer is not enabled' } else { $null }
+Invoke-Step -Name 'Trust the public driver test signer' -SkipReason $driverTestSignerSkip -Tag 'driver_test_signer' -Verify {
+    $trust = Invoke-BootstrapDriverTestSigner -Signer $driverTestSigner
+    $detail = if ($trust.Verified) { 'pinned public signer is present in LocalMachine\Root and TrustedPublisher' }
+        else { "pinned public signer is missing from LocalMachine stores: $($trust.MissingStores -join ', ')" }
+    [pscustomobject]@{ Ok = $trust.Verified; Detail = $detail }
+} -Action {
+    $trust = Invoke-BootstrapDriverTestSigner -Signer $driverTestSigner -Install
+    if (-not $trust.Verified) { throw 'The public driver test signer was not verified in both stores.' }
+    Write-Host 'Pinned public driver test signer verified in LocalMachine\Root and TrustedPublisher.'
 }
 
 # ----------------------------------------------------------------------------
