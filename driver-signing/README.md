@@ -248,11 +248,11 @@ cancel. With `-Thumbprint $thumbprint`, it selects that exact managed identity
 directly. Remove `-WhatIf` and confirm to apply. For developer public trust,
 use `-Scope Developer` instead.
 
-The installer and bootstrap record only store entries they actually add.
-Removal matches both the recorded thumbprint and the SHA-256 of the public
-certificate. Trust added manually or before ownership recording was introduced
-is not adopted automatically; review those entries and remove them separately
-if authorized. Neither the private signing identity in `CurrentUser\My`,
+The installer and bootstrap mark only store entries they actually add.
+Removal requires the store-local marker and the exact public certificate.
+A manually imported `.cer` does not carry that marker. Trust from earlier
+preview versions that used a separate registry receipt is not adopted;
+review and remove those entries manually if authorized. Neither the private signing identity in `CurrentUser\My`,
 the PFX backup, nor `TESTSIGNING` is changed. Before removing trust, check that
 the VM does not depend on a test-signed driver at the next boot.
 
@@ -339,8 +339,8 @@ Controller-side `-ResolveSecretsTo` reduces these to inline Base64 for
 deployment without a separate certificate file or vault access in the guest.
 Starting with a `.cer`? See [use the file directly or convert it to Base64](../docs/windows-bootstrap.md#start-with-a-public-cer-file).
 The bootstrap step does not depend on a guest rename. Run
-`-Only driver_test_signer -Verify` to check `Root` and `TrustedPublisher`
-without writing. Private identity
+`-Only driver_test_signer -Verify` with inline or file input to check `Root`
+and `TrustedPublisher` without writing or accessing a vault. Private identity
 recovery stays interactive under the real developer account; boot mode is a
 separate operator action.
 
@@ -350,7 +350,7 @@ detects a stale embedded copy without changing any files.
 
 `Set-DriverTestTarget.ps1` is maintained directly and requires no generation.
 When changing public trust behavior, review both the target script and the
-bootstrap separately. They must continue to use the same receipt format so
+bootstrap separately. They must continue to use the same store-local marker so
 the managed removal command can remove trust installed by either workflow.
 
 ## Native smoke check
