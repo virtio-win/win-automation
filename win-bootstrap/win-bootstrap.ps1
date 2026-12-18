@@ -1099,18 +1099,6 @@ function ConvertTo-DriverTestPublicCertificate {
     }
 }
 
-function Test-ExactDriverTestCertificate {
-    param($Store, $Certificate)
-    $encoded = [Convert]::ToBase64String($Certificate.RawData)
-    foreach ($item in $Store.Certificates) {
-        if ($item.Thumbprint -ieq $Certificate.Thumbprint -and
-            [Convert]::ToBase64String($item.RawData) -ceq $encoded) {
-            return $true
-        }
-    }
-    return $false
-}
-
 function Get-DriverTestPublicCertificateDigest {
     param([System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate)
     $sha256 = [System.Security.Cryptography.SHA256]::Create()
@@ -1118,25 +1106,98 @@ function Get-DriverTestPublicCertificateDigest {
     finally { $sha256.Dispose() }
 }
 
-function Open-DriverTestTrustReceiptKey {
-    param(
-        [ValidateSet('CurrentUser', 'LocalMachine')] [string] $Location,
-        [ValidateSet('TrustedPublisher', 'Root')] [string] $StoreName,
-        [switch] $Create,
-        [switch] $Writable
-    )
-    $hive = [Microsoft.Win32.RegistryHive] $Location
-    $base = [Microsoft.Win32.RegistryKey]::OpenBaseKey($hive, [Microsoft.Win32.RegistryView]::Registry64)
-    try {
-        $path = "SOFTWARE\virtio-win\win-automation\DriverTestSignerTrust\$StoreName"
-        if ($Create) { return $base.CreateSubKey($path) }
-        return $base.OpenSubKey($path, $Writable.IsPresent)
-    } finally { $base.Dispose() }
+function Get-DriverTestTrustMarker {
+    param([string] $Location, [string] $StoreName, [string] $Digest)
+    return "virtio-win DriverTestSigner v1:${Location}:${StoreName}:$Digest"
+}
+
+function Get-ExactDriverTestCertificate {
+    param($Store, $Certificate)
+    $encoded = [Convert]::ToBase64String($Certificate.RawData)
+    foreach ($item in $Store.Certificates) {
+        if ($item.Thumbprint -ieq $Certificate.Thumbprint -and
+            [Convert]::ToBase64String($item.RawData) -ceq $encoded) { $item }
+    }
 }
 
 function New-DriverTestTrustStore {
     param([string] $StoreName, [System.Security.Cryptography.X509Certificates.StoreLocation] $Location)
     [System.Security.Cryptography.X509Certificates.X509Store]::new($StoreName, $Location)
+}
+
+function Open-ExistingDriverTestTrustStore {
+    param($Store)
+    $flags = [System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly -bor
+        [System.Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly
+    try { $Store.Open($flags); return $true }
+    catch {
+        if ($_.Exception.GetBaseException().HResult.ToString('X8') -notin @('80070002', '80092004')) { throw }
+        return $false
+    }
+}
+
+function Invoke-WithDriverTestTrustLock {
+    param([System.Security.Cryptography.X509Certificates.StoreLocation] $Location, [scriptblock] $Action)
+    $security = [Security.AccessControl.MutexSecurity]::new()
+    $security.SetAccessRuleProtection($true, $false)
+    if ($Location -eq 'LocalMachine') {
+        $ids = @('S-1-5-18', 'S-1-5-32-544') # SYSTEM and built-in Administrators
+        $name = 'Global\VirtioWin.DriverTestSignerTrust.v1.Machine'
+    } else {
+        $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
+        try { $ids = @($identity.User.Value) } finally { $identity.Dispose() }
+        $name = "Global\VirtioWin.DriverTestSignerTrust.v1.$($ids[0])"
+    }
+    foreach ($sid in $ids) {
+        $security.AddAccessRule([Security.AccessControl.MutexAccessRule]::new(
+            [Security.Principal.SecurityIdentifier]::new($sid),
+            [Security.AccessControl.MutexRights]::FullControl, [Security.AccessControl.AccessControlType]::Allow))
+    }
+    $created = $false
+    $mutex = if ($PSVersionTable.PSEdition -eq 'Core') {
+        [Threading.MutexAcl]::Create($false, $name, [ref]$created, $security)
+    } else { [Threading.Mutex]::new($false, $name, [ref]$created, $security) }
+    $held = $false
+    try {
+        try { $held = $mutex.WaitOne(15000) }
+        catch [Threading.AbandonedMutexException] {
+            $held = $true
+            throw 'An earlier managed trust operation was interrupted. Inspect both stores before retrying.'
+        }
+        if (-not $held) { throw 'Another managed trust operation is active; no changes were made.' }
+        & $Action
+    } finally {
+        if ($held) { $mutex.ReleaseMutex() }
+        $mutex.Dispose()
+    }
+}
+
+function Add-NewMarkedDriverTestCertificate {
+    param($Store, [System.Security.Cryptography.X509Certificates.X509Certificate2] $Certificate, [string] $Marker)
+    if (-not ('VirtioWin.DriverTestCertificateStore' -as [type])) {
+        Add-Type -TypeDefinition @'
+using System;
+using System.Runtime.InteropServices;
+namespace VirtioWin {
+    public static class DriverTestCertificateStore {
+        [DllImport("crypt32.dll", SetLastError = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        public static extern bool CertAddCertificateContextToStore(IntPtr store, IntPtr cert, uint disposition, IntPtr result);
+    }
+}
+'@
+    }
+    $copy = [System.Security.Cryptography.X509Certificates.X509Certificate2]::new($Certificate.RawData)
+    try {
+        # FriendlyName is a store property, not part of the DER. Import it
+        # with the new entry; a raw .cer import does not carry ownership.
+        $copy.FriendlyName = $Marker
+        # CERT_STORE_ADD_NEW (1) refuses to replace a concurrently added entry.
+        if (-not [VirtioWin.DriverTestCertificateStore]::CertAddCertificateContextToStore(
+                $Store.StoreHandle, $copy.Handle, 1, [IntPtr]::Zero)) {
+            throw [ComponentModel.Win32Exception]::new([Runtime.InteropServices.Marshal]::GetLastWin32Error())
+        }
+    } finally { $copy.Dispose() }
 }
 
 function Invoke-DriverTestPublicTrust {
@@ -1148,57 +1209,57 @@ function Invoke-DriverTestPublicTrust {
 
     if ($Certificate.HasPrivateKey) { throw 'Private keys must not be used by the trust installer.' }
     $stores = @('TrustedPublisher', 'Root')
-    $missing = @()
-    $added = @()
-    $readExisting = [System.Security.Cryptography.X509Certificates.OpenFlags]::ReadOnly -bor
-        [System.Security.Cryptography.X509Certificates.OpenFlags]::OpenExistingOnly
-    foreach ($name in $stores) {
-        $store = New-DriverTestTrustStore -StoreName $name -Location $Location
-        try {
+    if (-not $Install) {
+        $missing = @(foreach ($name in $stores) {
+            $store = New-DriverTestTrustStore -StoreName $name -Location $Location
             try {
-                $store.Open($readExisting)
-                if (Test-ExactDriverTestCertificate $store $Certificate) { continue }
-            } catch {
-                # A read must not create a missing store, including in -Verify.
-                if ($_.Exception.GetBaseException().HResult.ToString('X8') -notin @('80070002', '80092004')) { throw }
+                if (-not (Open-ExistingDriverTestTrustStore $store) -or
+                    @(Get-ExactDriverTestCertificate $store $Certificate).Count -eq 0) { $name }
             } finally { $store.Close() }
-
-            if (-not $Install) {
-                $missing += $name
-                continue
-            }
-            $receiptKey = $null
-            try {
-                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
-                if (-not (Test-ExactDriverTestCertificate $store $Certificate)) {
-                    # Pre-existing entries never gain an ownership receipt.
-                    $receiptKey = Open-DriverTestTrustReceiptKey -Location $Location -StoreName $name -Create
-                    if (-not $receiptKey) { throw 'Could not open the managed trust receipt store.' }
-                    $store.Add($Certificate)
-                    if (-not (Test-ExactDriverTestCertificate $store $Certificate)) {
-                        throw 'Could not verify the exact public certificate after import.'
-                    }
-                    $thumbprint = $Certificate.Thumbprint.ToUpperInvariant()
-                    $digest = Get-DriverTestPublicCertificateDigest $Certificate
-                    $receiptKey.SetValue($thumbprint, $digest, [Microsoft.Win32.RegistryValueKind]::String)
-                    if ($receiptKey.GetValue($thumbprint) -cne $digest) {
-                        throw 'The certificate was imported but the ownership receipt could not be verified.'
-                    }
-                    $added += $name
-                }
-            } finally {
-                if ($receiptKey) { $receiptKey.Dispose() }
-                $store.Close()
-            }
-        } catch {
-            throw "Could not verify or install trust in $Location\$name. Inspect both expected stores for the pinned thumbprint before retrying. $($_.Exception.Message)"
-        }
+        })
+        return [pscustomobject]@{ RequiredStores = $stores; MissingStores = $missing;
+            AddedStores = @(); Verified = $missing.Count -eq 0 }
     }
-    [pscustomobject]@{
-        RequiredStores = $stores
-        MissingStores = $missing
-        AddedStores = $added
-        Verified = $missing.Count -eq 0
+
+    Invoke-WithDriverTestTrustLock -Location $Location -Action {
+        $added = @()
+        foreach ($name in $stores) {
+            $marker = Get-DriverTestTrustMarker $Location $name (Get-DriverTestPublicCertificateDigest $Certificate)
+            $store = New-DriverTestTrustStore -StoreName $name -Location $Location
+            try {
+                if ((Open-ExistingDriverTestTrustStore $store) -and
+                    @(Get-ExactDriverTestCertificate $store $Certificate).Count -gt 0) { continue }
+                $store.Close()
+                $store.Open([System.Security.Cryptography.X509Certificates.OpenFlags]::ReadWrite)
+                if (@(Get-ExactDriverTestCertificate $store $Certificate).Count -gt 0) { continue }
+                Add-NewMarkedDriverTestCertificate -Store $store -Certificate $Certificate -Marker $marker
+                try {
+                    $matches = @(Get-ExactDriverTestCertificate $store $Certificate)
+                    if ($matches.Count -ne 1 -or $matches[0].HasPrivateKey -or $matches[0].FriendlyName -cne $marker) {
+                        throw 'Managed marker is missing or incorrect.'
+                    }
+                } catch {
+                    # Only roll back the exact public entry after ADD_NEW succeeded.
+                    try {
+                        $matches = @(Get-ExactDriverTestCertificate $store $Certificate)
+                        if ($matches.Count -eq 1 -and -not $matches[0].HasPrivateKey) { $store.Remove($matches[0]) }
+                        if (@(Get-ExactDriverTestCertificate $store $Certificate).Count -gt 0) {
+                            throw 'New trust entry remains present.'
+                        }
+                    } catch {
+                        throw 'Managed marker verification and rollback failed.'
+                    }
+                    throw 'Managed marker could not be verified; the new trust entry is absent.'
+                }
+                $added += $name
+            } catch {
+                throw "Could not install or verify trust in $Location\$name ($($Certificate.Thumbprint)). Inspect both stores before retrying. $($_.Exception.Message)"
+            } finally { $store.Close() }
+        }
+        # Verify both stores again while managed writers remain serialized.
+        $final = Invoke-DriverTestPublicTrust -Certificate $Certificate -Location $Location
+        $final.AddedStores = $added
+        $final
     }
 }
 # END GENERATED DRIVER TEST CERTIFICATE HELPERS
@@ -1211,7 +1272,7 @@ function Get-BootstrapDriverTestSignerConfig {
         throw "'driver_test_signer' must be a map with explicit boolean 'enable'."
     }
     $sourceKeys = @('certificate_der_base64', 'certificate_path', 'certificate_secret', 'certificate_secret_id')
-    foreach ($key in $entry.Keys) {
+    foreach ($key in $entry.PSBase.Keys) {
         if ($key -notin (@('enable', 'expected_thumbprint') + $sourceKeys)) {
             throw "'driver_test_signer' contains an unsupported field; only public DER certificate input is permitted."
         }
@@ -1254,7 +1315,7 @@ function Resolve-BootstrapDriverTestSigner {
     switch ($Signer.SourceKey) {
         'certificate_path' {
             $baseDir = if ($script:ResolvedConfigSource -and $script:ResolvedConfigSource.Kind -eq 'Path') {
-                Split-Path -Parent ([IO.Path]::GetFullPath($script:ResolvedConfigSource.Value))
+                Split-Path -Parent $script:ResolvedConfigSource.Value
             } else { (Get-Location).Path }
             $path = if ([IO.Path]::IsPathRooted($value)) { $value } else { Join-Path $baseDir $value }
             $file = Get-Item -LiteralPath $path -ErrorAction Stop
@@ -1286,6 +1347,9 @@ function Resolve-BootstrapDriverTestSigner {
 
 function Invoke-BootstrapDriverTestSigner {
     param([Parameter(Mandatory = $true)] $Signer, [switch] $Install)
+    if (-not $Install -and $Signer.SourceKey -in @('certificate_secret', 'certificate_secret_id')) {
+        throw 'Verify does not access Bitwarden for driver_test_signer. Use a local public .cer or a config prepared with -ResolveSecretsTo.'
+    }
     $certificate = Resolve-BootstrapDriverTestSigner -Signer $Signer
     try {
         Invoke-DriverTestPublicTrust -Certificate $certificate -Location LocalMachine -Install:$Install
@@ -1841,10 +1905,10 @@ function Get-ConfigText {
     )
 
     if ($Source.Kind -eq 'Path') {
-        if (-not (Test-Path $Source.Value)) {
+        if (-not (Test-Path -LiteralPath $Source.Value -PathType Leaf)) {
             throw "Config file not found: $($Source.Value)"
         }
-        return Get-Content -Path $Source.Value -Raw
+        return Get-Content -LiteralPath $Source.Value -Raw
     }
 
     $requestUrl = [string]$Source.Value
@@ -1987,6 +2051,11 @@ function Get-BootstrapConfigSourceText {
         [switch]$Quiet
     )
     $configSource = Resolve-ConfigSource -ConfigPath $ConfigPath -ConfigUrl $ConfigUrl
+    if ($configSource.Kind -eq 'Path') {
+        $file = Get-Item -LiteralPath $configSource.Value -ErrorAction Stop
+        if ($file -isnot [IO.FileInfo]) { throw 'Bootstrap config must be a filesystem file.' }
+        $configSource.Value = $file.FullName
+    }
     $script:ResolvedConfigSource = $configSource
     if ($configSource.Kind -eq 'Url') {
         $script:ConfigAuthOrigin = Get-UrlOrigin -Url $configSource.Value
@@ -2229,7 +2298,8 @@ function Install-BwsCli {
     # exact asset-name convention shifts slightly, as long as these
     # substrings remain - a safe assumption given Rust's standard
     # target-triple naming.
-    $archToken = if ($Arch -eq 'arm64') { 'aarch64' } else { 'x86_64' }
+    # -ResolveSecretsTo can install bws before the normal platform setup.
+    $archToken = if ($env:PROCESSOR_ARCHITECTURE -eq 'ARM64') { 'aarch64' } else { 'x86_64' }
     $zipAsset = $release.assets | Where-Object { $_.name -like "*$archToken*" -and $_.name -like '*pc-windows-msvc*' } | Select-Object -First 1
     $checksumsAsset = $release.assets | Where-Object { $_.name -like '*sha256-checksums*' } | Select-Object -First 1
     if (-not $zipAsset) {
@@ -4207,7 +4277,7 @@ if ($ResolveSecretsTo) {
     Assert-ConfigNoConflicts -Config $Config -InstallPowershell7Config $installPowershell7Config -Powershell7Dependents $powershell7Dependents
 
     $baseDir = if ($script:ResolvedConfigSource -and $script:ResolvedConfigSource.Kind -eq 'Path') {
-        Split-Path -Parent ([System.IO.Path]::GetFullPath($script:ResolvedConfigSource.Value))
+        Split-Path -Parent $script:ResolvedConfigSource.Value
     } else {
         (Get-Location).Path
     }

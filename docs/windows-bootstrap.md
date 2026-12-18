@@ -632,14 +632,14 @@ validates the selected source and writes only the normalized inline certificate
 for this block, so the target can still receive just the standalone bootstrap
 and YAML without the vault or a separate certificate file.
 
-Use `-Only driver_test_signer -Verify` to check the two existing stores
-without changing them. A vault-backed source uses the existing Bitwarden
-resolver; use `-ResolveSecretsTo` on the controller if the target must avoid
-vault access. A missing entry reports `NOT APPLIED`. After approval,
+Use `-Only driver_test_signer -Verify` with inline or file input to check
+the two existing stores. Signer verification never accesses Bitwarden; for a
+vault-backed source, pre-resolve it with `-ResolveSecretsTo` or verify using a
+local public `.cer`. A missing entry reports `NOT APPLIED`. After approval,
 use `-Only driver_test_signer -NoReboot` to add only missing entries and
 verify their presence. This step does not set BCD, install a driver, or itself
 request a reboot. Any `TESTSIGNING` change remains a separate operator action.
-Newly added entries are recorded for the
+Newly added entries are marked in their certificate store for the
 [managed removal script](../driver-signing/README.md#remove-managed-public-trust).
 Bootstrap does not claim ownership of pre-existing trust entries.
 
