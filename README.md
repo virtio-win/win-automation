@@ -1,11 +1,13 @@
 # Windows Automation Tools
 
-A collection of automation tooling for Windows environments, split into two areas:
+A collection of automation tooling for Windows environments:
 
 - [`win-bootstrap/`](win-bootstrap/) — the generic, config-driven bootstrap engine for a freshly installed Windows machine.
 - [`dev-env-bootstrap/`](dev-env-bootstrap/) — PowerShell scripts that run *inside* an already-bootstrapped Windows guest/machine to set up build environments for [kvm-guest-drivers-windows](https://github.com/virtio-win/kvm-guest-drivers-windows/) and supporting VM tooling.
+- [`driver-signing/`](driver-signing/) — optional local test signing of a standalone Windows driver binary using a developer test identity.
 
-All documentation for both areas lives under [`docs/`](docs/); the code folders themselves contain only scripts/config.
+General documentation lives under [`docs/`](docs/); the driver-signing tools
+have their own [workflow guide](driver-signing/README.md).
 
 ## Documentation
 
@@ -18,6 +20,7 @@ All documentation for both areas lives under [`docs/`](docs/); the code folders 
 
 - [Visual Studio build environment](docs/visual-studio-env.md)
 - [UTM WebDAV file size limit](docs/utm-webdav-limit.md)
+- [Driver test signing: certificate setup and signing](driver-signing/README.md)
 
 ## win-bootstrap
 
