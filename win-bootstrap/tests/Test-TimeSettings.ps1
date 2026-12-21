@@ -33,9 +33,42 @@ if ($errors) { throw ($errors -join "`n") }
     }
 }
 
-$steps = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text -like 'Invoke-Step *' })
+function Get-ExecutableBootstrapSteps($root) {
+    $root.EndBlock.FindAll({
+        param($node)
+        if ($node -isnot [System.Management.Automation.Language.CommandAst] -or
+            $node.GetCommandName() -ne 'Invoke-Step') { return $false }
+        for ($parent = $node.Parent; $null -ne $parent; $parent = $parent.Parent) {
+            if ($parent -is [System.Management.Automation.Language.FunctionDefinitionAst]) { return $false }
+            if ($parent -is [System.Management.Automation.Language.ScriptBlockExpressionAst]) {
+                # Skip callbacks passed as arguments or assigned for later
+                # use, but include script blocks directly invoked with & or .
+                $caller = $parent.Parent
+                if ($caller -isnot [System.Management.Automation.Language.CommandAst] -or
+                    $caller.InvocationOperator -notin @('Ampersand', 'Dot') -or
+                    $caller.CommandElements[0] -ne $parent) { return $false }
+            }
+        }
+        return $true
+    }, $true) | Sort-Object { $_.Extent.StartOffset }
+}
+
+$fixture = [System.Management.Automation.Language.Parser]::ParseInput(@'
+function Deferred { Invoke-Step -Tag 'not_invoked' }
+Register-Callback { Invoke-Step -Tag 'callback' }
+if ($configured) { foreach ($item in $items) { Invoke-Step -Tag 'local_users' } }
+& { Invoke-Step -Tag 'direct_invocation' }
+Invoke-Step -Tag 'time_zone'
+'@, [ref]$null, [ref]$null)
+$fixtureSteps = @(Get-ExecutableBootstrapSteps $fixture)
+if ($fixtureSteps.Count -ne 3 -or $fixtureSteps[0].Extent.Text -notlike "*-Tag 'local_users'" -or
+    $fixtureSteps[1].Extent.Text -notlike "*-Tag 'direct_invocation'") {
+    throw 'The ordering check must include executable branches and exclude deferred code.'
+}
+
+$steps = @(Get-ExecutableBootstrapSteps $ast)
 if ($steps.Count -eq 0 -or $steps[0].Extent.Text -notlike "*-Tag 'time_zone'*") {
-    throw 'The time zone must be the first top-level configured step.'
+    throw 'The time zone must precede every executable provisioning step, including conditional local users.'
 }
 $timeStatements = @($ast.EndBlock.Statements | Where-Object {
     ($_.Extent.Text -like 'Invoke-Step *' -and $_.Extent.Text -match "-Tag '(time_zone|rtc_clock)'") -or
