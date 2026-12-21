@@ -1163,7 +1163,9 @@ time_zone: "Central Europe Standard Time"
 # rtc_clock: utc
 ```
 
-The time zone uses a Windows ID and changes only displayed local time.
+The time zone uses a Windows ID and changes only displayed local time. It is
+the first configured bootstrap step after preflight, before settings such as
+user, network, and Windows Update configuration.
 `rtc_clock` sets the Windows RTC interpretation to `utc` or `localtime`.
 Omit either key to leave its setting unchanged. `-Verify` reads the configured
 settings; it does not prove that a cold boot will provide correct UTC.
