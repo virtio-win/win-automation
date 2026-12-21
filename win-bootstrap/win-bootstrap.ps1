@@ -1592,14 +1592,14 @@ function Test-BootstrapConfig {
         if (-not (Test-Ipv4Address $dnsEntry)) { $problems.Add("network.dns entry '$dnsEntry' is not a valid IPv4 address.") }
     }
 
-    if ($Config.Contains('time_zone')) {
+    if ($Config -is [System.Collections.IDictionary] -and $Config.Contains('time_zone')) {
         $zoneId = Get-ConfigValue $Config @('time_zone')
         if ($zoneId -isnot [string] -or $zoneId.Length -lt 1 -or $zoneId.Length -gt 128 -or $zoneId -cne $zoneId.Trim() -or
             $zoneId -notin @([TimeZoneInfo]::GetSystemTimeZones().Id)) {
             $problems.Add('time_zone must be a supported Windows time zone ID.')
         }
     }
-    if ($Config.Contains('rtc_clock')) {
+    if ($Config -is [System.Collections.IDictionary] -and $Config.Contains('rtc_clock')) {
         $rtcClock = Get-ConfigValue $Config @('rtc_clock')
         if ($rtcClock -isnot [string] -or $rtcClock -cnotin @('utc', 'localtime')) {
             $problems.Add('rtc_clock must be utc or localtime.')
