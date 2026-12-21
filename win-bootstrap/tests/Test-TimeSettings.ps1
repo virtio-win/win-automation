@@ -4,8 +4,35 @@ $ErrorActionPreference = 'Stop'
 $path = Join-Path (Split-Path $PSScriptRoot) 'win-bootstrap.ps1'
 $tokens = $null
 $errors = $null
-$null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+$ast = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
 if ($errors) { throw ($errors -join "`n") }
+
+# Run the real YAML parser and preflight without executing the bootstrap
+# entry point or loading the engine's step actions.
+& {
+    foreach ($statement in $ast.EndBlock.Statements) {
+        if ($statement -is [System.Management.Automation.Language.FunctionDefinitionAst] -or
+            ($statement -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+             $statement.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+             $statement.Left.VariablePath.UserPath -like 'script:Valid*')) {
+            . ([scriptblock]::Create($statement.Extent.Text))
+        }
+    }
+    foreach ($text in @('', '   ', "# comment only`n# another comment")) {
+        $config = ConvertFrom-BootstrapYaml -Text $text
+        if ($null -ne $config -or (Test-BootstrapConfig -Config $config).Count -ne 0) {
+            throw 'Empty or comment-only bootstrap YAML must pass preflight.'
+        }
+    }
+    $valid = ConvertFrom-BootstrapYaml -Text "time_zone: UTC`nrtc_clock: utc"
+    if ((Test-BootstrapConfig -Config $valid).Count -ne 0) { throw 'Valid time options must pass preflight.' }
+    $invalid = ConvertFrom-BootstrapYaml -Text "time_zone: Not a real zone`nrtc_clock: true"
+    $problems = Test-BootstrapConfig -Config $invalid
+    if ($problems.Count -ne 2 -or $problems[0] -notlike 'time_zone *' -or $problems[1] -notlike 'rtc_clock *') {
+        throw 'Preflight must reject each invalid option when it is present.'
+    }
+}
+
 $source = Get-Content -LiteralPath $path -Raw
 $start = $source.IndexOf('function Test-BootstrapTimeZone {')
 $end = $source.IndexOf('function Get-TimeSyncState {')
