@@ -1,0 +1,67 @@
+# Isolated regression checks for the standalone engine's optional time steps.
+# Run with pwsh -NoProfile -File win-bootstrap/tests/Test-TimeSettings.ps1.
+$ErrorActionPreference = 'Stop'
+$path = Join-Path (Split-Path $PSScriptRoot) 'win-bootstrap.ps1'
+$tokens = $null
+$errors = $null
+$null = [System.Management.Automation.Language.Parser]::ParseFile($path, [ref]$tokens, [ref]$errors)
+if ($errors) { throw ($errors -join "`n") }
+$source = Get-Content -LiteralPath $path -Raw
+$start = $source.IndexOf('function Test-BootstrapTimeZone {')
+$end = $source.IndexOf('function Get-TimeSyncState {')
+if ($start -lt 0 -or $end -le $start) { throw 'Time settings step boundaries are unavailable.' }
+$testSteps = [scriptblock]::Create($source.Substring($start, $end - $start))
+
+function Get-ConfigValue ($Map, $Keys) { $Map[$Keys[0]] }
+function Get-TimeZone { [pscustomobject]@{ Id = $script:zone } }
+function Set-TimeZone ($Id) { $script:zoneWrites++; $script:zone = $Id }
+function Get-Item ($LiteralPath) {
+    if ($LiteralPath -ne 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation') { throw 'Unexpected registry path' }
+    $key = [pscustomobject]@{}
+    $key | Add-Member ScriptMethod GetValueNames { if ($null -ne $script:rtc) { 'RealTimeIsUniversal' } }
+    $key | Add-Member ScriptMethod GetValueKind { $script:rtcKind }
+    $key | Add-Member ScriptMethod GetValue { $script:rtc }
+    $key | Add-Member ScriptMethod Dispose {}
+    $key
+}
+function New-ItemProperty ($LiteralPath, $Name, $PropertyType, $Value, [switch]$Force) {
+    if ($LiteralPath -ne 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' -or
+        $Name -ne 'RealTimeIsUniversal' -or $PropertyType -ne 'DWord') { throw 'Unexpected registry write' }
+    $script:rtcWrites++
+    $script:rtc = $Value
+    $script:rtcKind = [Microsoft.Win32.RegistryValueKind]::DWord
+}
+function Invoke-Step ($Name, $SkipReason, $Tag, [scriptblock]$Verify, [scriptblock]$Action) {
+    if ($SkipReason) { return }
+    if ($script:verifyMode) {
+        $result = & $Verify
+        $script:observations[$Tag] = $result.Ok
+    } else { & $Action }
+}
+function Invoke-Fixture ($Config, [switch]$NoReboot) { & $testSteps }
+
+$script:zone = 'UTC'
+$script:rtc = $null
+$script:zoneWrites = $script:rtcWrites = 0
+$script:verifyMode = $false
+Invoke-Fixture @{}
+if ($script:zoneWrites -or $script:rtcWrites) { throw 'Omitted keys must not write anything.' }
+
+$desired = @{time_zone = 'Central Europe Standard Time'; rtc_clock = 'utc'}
+$script:verifyMode = $true
+$script:observations = @{}
+Invoke-Fixture $desired
+if ($script:observations.Count -ne 2 -or $script:observations['time_zone'] -ne $false -or
+    $script:observations['rtc_clock'] -ne $false -or $script:zoneWrites -or $script:rtcWrites) { throw 'Verify must observe both mismatches without writes.' }
+
+$script:verifyMode = $false
+$refused = $false
+try { Invoke-Fixture @{rtc_clock = 'utc'} } catch { $refused = $_.Exception.Message -like '*requires -NoReboot*' }
+if (-not $refused -or $script:rtcWrites) { throw 'RTC changes must require -NoReboot.' }
+Invoke-Fixture $desired -NoReboot -WarningAction SilentlyContinue
+Invoke-Fixture $desired -NoReboot
+if ($script:zoneWrites -ne 1 -or $script:rtcWrites -ne 1 -or $script:rtc -ne 1) { throw 'Apply must read back each setting and be idempotent.' }
+
+Invoke-Fixture @{rtc_clock = 'localtime'} -NoReboot
+if ($script:rtcWrites -ne 2 -or $script:rtc -ne 0 -or $script:zoneWrites -ne 1) { throw 'RTC rollback must not change the time zone.' }
+Write-Output 'Time settings regression checks passed.'

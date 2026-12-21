@@ -808,6 +808,10 @@ power:
 # ----------------------------------------------------------------------------
 # time_sync
 # ----------------------------------------------------------------------------
+# Optional independent Windows time settings; omission leaves them unchanged.
+# time_zone: "Central Europe Standard Time"
+# rtc_clock: utc # Requires -NoReboot to apply; match the hypervisor before boot.
+#
 # Optional Windows Time client peers. Use reachable DNS names or IPv4
 # addresses from the target network. The engine appends the W32Time client
 # flag 0x8, configures manual peers, restarts W32Time, and requests a resync.

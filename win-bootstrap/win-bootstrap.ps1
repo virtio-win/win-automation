@@ -174,7 +174,7 @@
     powershell7, windows_terminal, ssh, winssh_agent, computer_name,
     firewall, smb, local_users, first_login, sudo, crash_dump,
     kernel_debugging, cleanup, product_key, power, network, privacy,
-    time_sync, windows_update. Matching is case-insensitive.
+    time_zone, rtc_clock, time_sync, windows_update. Matching is case-insensitive.
 
     If ssh_server.default_shell/windows_terminal.default_profile: pwsh7 is
     configured, -Only automatically pulls the "powershell7" tag back in
@@ -452,7 +452,7 @@ $script:KnownStepTags = @(
     'windows_terminal', 'ssh', 'winssh_agent', 'computer_name', 'firewall',
     'smb', 'local_users', 'first_login', 'sudo', 'crash_dump',
     'kernel_debugging', 'cleanup', 'product_key', 'power', 'network', 'privacy',
-    'time_sync', 'windows_update'
+    'time_zone', 'rtc_clock', 'time_sync', 'windows_update'
 )
 
 # A comma-separated -Only/-Skip value (e.g. "ssh,computer_name") only gets
@@ -1590,6 +1590,20 @@ function Test-BootstrapConfig {
     }
     foreach ($dnsEntry in $networkDns) {
         if (-not (Test-Ipv4Address $dnsEntry)) { $problems.Add("network.dns entry '$dnsEntry' is not a valid IPv4 address.") }
+    }
+
+    if ($Config.Contains('time_zone')) {
+        $zoneId = Get-ConfigValue $Config @('time_zone')
+        if ($zoneId -isnot [string] -or $zoneId.Length -lt 1 -or $zoneId.Length -gt 128 -or $zoneId -cne $zoneId.Trim() -or
+            $zoneId -notin @([TimeZoneInfo]::GetSystemTimeZones().Id)) {
+            $problems.Add('time_zone must be a supported Windows time zone ID.')
+        }
+    }
+    if ($Config.Contains('rtc_clock')) {
+        $rtcClock = Get-ConfigValue $Config @('rtc_clock')
+        if ($rtcClock -isnot [string] -or $rtcClock -cnotin @('utc', 'localtime')) {
+            $problems.Add('rtc_clock must be utc or localtime.')
+        }
     }
 
     # time_sync: peer names are data, never caller-supplied w32tm flags.
@@ -7652,6 +7666,60 @@ Invoke-Step -Name 'Configure network settings' -SkipReason $networkSkip -Tag 'ne
 }
 
 # ----------------------------------------------------------------------------
+# Windows time zone and RTC interpretation are independent of the NTP client.
+# ----------------------------------------------------------------------------
+
+function Test-BootstrapTimeZone {
+    param([Parameter(Mandatory)] [string]$Id)
+    $actual = (Get-TimeZone -ErrorAction Stop).Id
+    [pscustomobject]@{ Ok = $actual -ieq $Id; Detail = "Windows time zone ID: $actual" }
+}
+
+$desiredTimeZone = Get-ConfigValue $Config @('time_zone')
+$timeZoneSkip = if ($null -eq $desiredTimeZone) { 'no time_zone configured' } else { $null }
+Invoke-Step -Name 'Set the Windows time zone' -SkipReason $timeZoneSkip -Tag 'time_zone' -Verify {
+    Test-BootstrapTimeZone -Id $desiredTimeZone
+} -Action {
+    if ((Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { return }
+    Set-TimeZone -Id $desiredTimeZone -ErrorAction Stop
+    if (-not (Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { throw 'Windows time zone readback did not match.' }
+}
+
+function Test-BootstrapRtcClock {
+    param([Parameter(Mandatory)] [ValidateSet('utc', 'localtime')] [string]$Mode)
+    $path = 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation'
+    $key = Get-Item -LiteralPath $path -ErrorAction Stop
+    try {
+        $name = 'RealTimeIsUniversal'
+        $actual = if ($name -notin $key.GetValueNames()) { 'localtime' }
+        elseif ($key.GetValueKind($name) -ne [Microsoft.Win32.RegistryValueKind]::DWord) { 'unknown' }
+        else {
+            switch ($key.GetValue($name)) {
+                0 { 'localtime' }
+                1 { 'utc' }
+                default { 'unknown' }
+            }
+        }
+        [pscustomobject]@{ Ok = $actual -ceq $Mode; Detail = "Configured Windows RTC interpretation: $actual (effective after cold boot)" }
+    }
+    finally { $key.Dispose() }
+}
+
+$desiredRtcClock = Get-ConfigValue $Config @('rtc_clock')
+$rtcClockSkip = if ($null -eq $desiredRtcClock) { 'no rtc_clock configured' } else { $null }
+Invoke-Step -Name 'Configure Windows RTC interpretation' -SkipReason $rtcClockSkip -Tag 'rtc_clock' -Verify {
+    Test-BootstrapRtcClock -Mode $desiredRtcClock
+} -Action {
+    if ((Test-BootstrapRtcClock -Mode $desiredRtcClock).Ok) { return }
+    if (-not $NoReboot) { throw 'Changing RTC interpretation requires -NoReboot; coordinate the hypervisor change before the next boot.' }
+    $rtcValue = if ($desiredRtcClock -ceq 'utc') { 1 } else { 0 }
+    New-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\TimeZoneInformation' `
+        -Name 'RealTimeIsUniversal' -PropertyType DWord -Value $rtcValue -Force -ErrorAction Stop | Out-Null
+    if (-not (Test-BootstrapRtcClock -Mode $desiredRtcClock).Ok) { throw 'Windows RTC interpretation readback did not match.' }
+    Write-Warning 'RTC interpretation changed. Do not boot until the hypervisor RTC uses the same mode. This step does not request a reboot.'
+}
+
+# -----------------------------------------------------------------------------
 # Windows Time client.  A selected manual peer is required in addition to the
 # configured registry values: a machine can retain an NtpServer entry while
 # falling back to Local CMOS Clock after a restore or a failed sync.

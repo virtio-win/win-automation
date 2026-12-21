@@ -299,6 +299,10 @@ Every capability below is opt-in via its config key, and can also be selectively
   W32Time manual peer list, restarts W32Time, and verifies peer selection.
   - Tag: `time_sync`
   - Config: [`time_sync`](#time_sync)
+- **Set the Windows time zone and RTC interpretation** — separate opt-in steps,
+  independent of the time service.
+  - Tags: `time_zone`, `rtc_clock`
+  - Config: [`time_zone` and `rtc_clock`](#time_zone-and-rtc_clock)
 - **Configure Windows Update behavior** — sets Windows Update to `auto`,
   `manual`, `pause` (up to 35 days), or `disable`.
   - Tag: `windows_update`
@@ -1150,6 +1154,25 @@ A map. Configures a static IP address (with subnet and default gateway), DNS ser
   `-AtStartup` scheduled task (SYSTEM context) that applies the configured settings about 30 seconds after the next boot, logging to `C:\ProgramData\win-bootstrap\network-config.log`. Unlike the one-shot, self-deleting tasks used elsewhere in this script (e.g. [`delete_bootstrap_user`](#delete_bootstrap_user)'s profile cleanup), this task is **re-registered on every bootstrap run** (not left alone) and **stays registered**, reapplying the same settings on every subsequent boot too - so a config change before the next reboot is picked up instead of a stale task applying outdated values, and any later manual drift on the machine gets corrected back on the next reboot too. Re-applying already-correct settings is a safe no-op (old addresses/routes are removed before the new ones are added). Skipped entirely if the live configuration already matches.
 - **`apply_after_reboot: false` (applies immediately)**: confirmation-gated
   the same way as [`recovery_partition`](#recovery_partition)'s delete - prompts for a literal `YES` unless `-Quiet` - warning explicitly that the current session may drop. Like [`delete_bootstrap_user`](#delete_bootstrap_user), the actual change is **deferred to the very end of the run** (after the final summary, and after even the bootstrap user deletion), so every other step's result is visible first.
+
+### `time_zone` and `rtc_clock`
+
+```yaml
+time_zone: "Central Europe Standard Time"
+# Only when the hypervisor presents a UTC RTC:
+# rtc_clock: utc
+```
+
+The time zone uses a Windows ID and changes only displayed local time.
+`rtc_clock` sets the Windows RTC interpretation to `utc` or `localtime`.
+Omit either key to leave its setting unchanged. `-Verify` reads the configured
+settings; it does not prove that a cold boot will provide correct UTC.
+
+Changing the RTC interpretation requires `-NoReboot`. Use `-Only rtc_clock`
+to stage the registry change separately. Power off the guest, configure the
+hypervisor to present the same RTC mode, then cold-boot and compare guest UTC
+with host UTC. Do not boot with mismatched modes. For recovery, revert both
+the guest setting and the hypervisor definition before the next boot.
 
 ### `time_sync`
 
