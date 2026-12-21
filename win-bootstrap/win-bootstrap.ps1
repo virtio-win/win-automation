@@ -4879,6 +4879,27 @@ else {
 }
 
 # ----------------------------------------------------------------------------
+# Set the requested Windows time zone before other configured steps.
+# This does not change the RTC interpretation or synchronize UTC.
+# ----------------------------------------------------------------------------
+
+function Test-BootstrapTimeZone {
+    param([Parameter(Mandatory)] [string]$Id)
+    $actual = (Get-TimeZone -ErrorAction Stop).Id
+    [pscustomobject]@{ Ok = $actual -ieq $Id; Detail = "Windows time zone ID: $actual" }
+}
+
+$desiredTimeZone = Get-ConfigValue $Config @('time_zone')
+$timeZoneSkip = if ($null -eq $desiredTimeZone) { 'no time_zone configured' } else { $null }
+Invoke-Step -Name 'Set the Windows time zone' -SkipReason $timeZoneSkip -Tag 'time_zone' -Verify {
+    Test-BootstrapTimeZone -Id $desiredTimeZone
+} -Action {
+    if ((Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { return }
+    Set-TimeZone -Id $desiredTimeZone -ErrorAction Stop
+    if (-not (Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { throw 'Windows time zone readback did not match.' }
+}
+
+# ----------------------------------------------------------------------------
 # 5. Allow running local PowerShell scripts
 # ----------------------------------------------------------------------------
 
@@ -7666,24 +7687,8 @@ Invoke-Step -Name 'Configure network settings' -SkipReason $networkSkip -Tag 'ne
 }
 
 # ----------------------------------------------------------------------------
-# Windows time zone and RTC interpretation are independent of the NTP client.
+# Windows RTC interpretation is independent of the NTP client.
 # ----------------------------------------------------------------------------
-
-function Test-BootstrapTimeZone {
-    param([Parameter(Mandatory)] [string]$Id)
-    $actual = (Get-TimeZone -ErrorAction Stop).Id
-    [pscustomobject]@{ Ok = $actual -ieq $Id; Detail = "Windows time zone ID: $actual" }
-}
-
-$desiredTimeZone = Get-ConfigValue $Config @('time_zone')
-$timeZoneSkip = if ($null -eq $desiredTimeZone) { 'no time_zone configured' } else { $null }
-Invoke-Step -Name 'Set the Windows time zone' -SkipReason $timeZoneSkip -Tag 'time_zone' -Verify {
-    Test-BootstrapTimeZone -Id $desiredTimeZone
-} -Action {
-    if ((Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { return }
-    Set-TimeZone -Id $desiredTimeZone -ErrorAction Stop
-    if (-not (Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { throw 'Windows time zone readback did not match.' }
-}
 
 function Test-BootstrapRtcClock {
     param([Parameter(Mandatory)] [ValidateSet('utc', 'localtime')] [string]$Mode)

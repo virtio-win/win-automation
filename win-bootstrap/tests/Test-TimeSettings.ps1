@@ -33,11 +33,17 @@ if ($errors) { throw ($errors -join "`n") }
     }
 }
 
-$source = Get-Content -LiteralPath $path -Raw
-$start = $source.IndexOf('function Test-BootstrapTimeZone {')
-$end = $source.IndexOf('function Get-TimeSyncState {')
-if ($start -lt 0 -or $end -le $start) { throw 'Time settings step boundaries are unavailable.' }
-$testSteps = [scriptblock]::Create($source.Substring($start, $end - $start))
+$steps = @($ast.EndBlock.Statements | Where-Object { $_.Extent.Text -like 'Invoke-Step *' })
+if ($steps.Count -eq 0 -or $steps[0].Extent.Text -notlike "*-Tag 'time_zone'*") {
+    throw 'The time zone must be the first top-level configured step.'
+}
+$timeStatements = @($ast.EndBlock.Statements | Where-Object {
+    ($_.Extent.Text -like 'Invoke-Step *' -and $_.Extent.Text -match "-Tag '(time_zone|rtc_clock)'") -or
+    ($_.Name -in @('Test-BootstrapTimeZone', 'Test-BootstrapRtcClock')) -or
+    ($_.Left.VariablePath.UserPath -in @('desiredTimeZone', 'timeZoneSkip', 'desiredRtcClock', 'rtcClockSkip'))
+})
+if ($timeStatements.Count -ne 8) { throw 'Time settings statements are unavailable.' }
+$testSteps = [scriptblock]::Create(($timeStatements.Extent.Text -join "`n"))
 
 function Get-ConfigValue ($Map, $Keys) { $Map[$Keys[0]] }
 function Get-TimeZone { [pscustomobject]@{ Id = $script:zone } }
