@@ -4603,9 +4603,30 @@ if ($powershell7Dependents.Count -gt 0) {
 }
 
 # ----------------------------------------------------------------------------
+# Set the requested Windows time zone before other configured steps.
+# This does not change the RTC interpretation or synchronize UTC.
+# ----------------------------------------------------------------------------
+
+function Test-BootstrapTimeZone {
+    param([Parameter(Mandatory)] [string]$Id)
+    $actual = (Get-TimeZone -ErrorAction Stop).Id
+    [pscustomobject]@{ Ok = $actual -ieq $Id; Detail = "Windows time zone ID: $actual" }
+}
+
+$desiredTimeZone = Get-ConfigValue $Config @('time_zone')
+$timeZoneSkip = if ($null -eq $desiredTimeZone) { 'no time_zone configured' } else { $null }
+Invoke-Step -Name 'Set the Windows time zone' -SkipReason $timeZoneSkip -Tag 'time_zone' -Verify {
+    Test-BootstrapTimeZone -Id $desiredTimeZone
+} -Action {
+    if ((Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { return }
+    Set-TimeZone -Id $desiredTimeZone -ErrorAction Stop
+    if (-not (Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { throw 'Windows time zone readback did not match.' }
+}
+
+# ----------------------------------------------------------------------------
 # 4. Create local user accounts and initialize their profiles
 # ----------------------------------------------------------------------------
-# Deliberately run this early, right after config parsing - so any account
+# Deliberately run this early, after the time zone step - so any account
 # this config creates (and its real Windows profile) already exists by the
 # time later steps run, rather than only at the very end of the run.
 # Configuring SSH keys for these same accounts still has to wait until
@@ -4876,27 +4897,6 @@ else {
 
         $script:LastCreatedUserPlainPassword = $null
     }
-}
-
-# ----------------------------------------------------------------------------
-# Set the requested Windows time zone before other configured steps.
-# This does not change the RTC interpretation or synchronize UTC.
-# ----------------------------------------------------------------------------
-
-function Test-BootstrapTimeZone {
-    param([Parameter(Mandatory)] [string]$Id)
-    $actual = (Get-TimeZone -ErrorAction Stop).Id
-    [pscustomobject]@{ Ok = $actual -ieq $Id; Detail = "Windows time zone ID: $actual" }
-}
-
-$desiredTimeZone = Get-ConfigValue $Config @('time_zone')
-$timeZoneSkip = if ($null -eq $desiredTimeZone) { 'no time_zone configured' } else { $null }
-Invoke-Step -Name 'Set the Windows time zone' -SkipReason $timeZoneSkip -Tag 'time_zone' -Verify {
-    Test-BootstrapTimeZone -Id $desiredTimeZone
-} -Action {
-    if ((Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { return }
-    Set-TimeZone -Id $desiredTimeZone -ErrorAction Stop
-    if (-not (Test-BootstrapTimeZone -Id $desiredTimeZone).Ok) { throw 'Windows time zone readback did not match.' }
 }
 
 # ----------------------------------------------------------------------------
