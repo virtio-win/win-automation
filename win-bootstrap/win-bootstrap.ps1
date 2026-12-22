@@ -7728,6 +7728,8 @@ Invoke-Step -Name 'Configure Windows RTC interpretation' -SkipReason $rtcClockSk
 # Windows Time client.  A selected manual peer is required in addition to the
 # configured registry values: a machine can retain an NtpServer entry while
 # falling back to Local CMOS Clock after a restore or a failed sync.
+# Wait-TimeSyncPeer classifies this function's NOT APPLIED Detail strings as
+# transient or hard; reword them only together with that list.
 # ----------------------------------------------------------------------------
 
 function Get-TimeSyncState {
@@ -7774,16 +7776,20 @@ function Wait-TimeSyncPeer {
     # A freshly booted machine needs time for W32Time to select the configured
     # peer: the post-reboot verification must not fail while the first sync is
     # still in flight. Only the transient service/source conditions are
-    # retried; a hard configuration error surfaces immediately.
+    # retried; a hard configuration error surfaces immediately. The transient
+    # set below mirrors Get-TimeSyncState's Detail strings verbatim; reword
+    # those strings only together with this list. W32Time can step the guest
+    # clock during this very wait, so the budget is measured monotonically
+    # instead of from the wall clock.
     $transientDetails = @(
         'W32Time is not running.',
         'W32Time source query failed.',
         'W32Time status query failed.',
         'W32Time has not selected a configured NTP peer.'
     )
-    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $budget = [System.Diagnostics.Stopwatch]::StartNew()
     $state = Get-TimeSyncState -Peers $Peers
-    while (-not $state.Ok -and $transientDetails -contains $state.Detail -and (Get-Date) -lt $deadline) {
+    while (-not $state.Ok -and $transientDetails -contains $state.Detail -and $budget.Elapsed.TotalSeconds -lt $TimeoutSeconds) {
         Start-Sleep -Seconds $PollSeconds
         $state = Get-TimeSyncState -Peers $Peers
     }
