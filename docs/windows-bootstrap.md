@@ -297,6 +297,9 @@ Every capability below is opt-in via its config key, and can also be selectively
   - Config: [`network`](#network)
 - **Synchronize Windows Time with configured NTP peers** — sets the
   W32Time manual peer list, restarts W32Time, and verifies peer selection.
+  The post-reboot verification waits up to two minutes for W32Time to select
+  a configured peer, so a first sync still in flight does not fail the step;
+  hard configuration errors still surface immediately.
   - Tag: `time_sync`
   - Config: [`time_sync`](#time_sync)
 - **Set the Windows time zone and RTC interpretation** — separate opt-in steps,
@@ -1197,10 +1200,13 @@ uses absolute guest deadlines.
 `-Verify` is read-only. It checks that W32Time is running, the configured
 manual peers match, the status query succeeds, and the current source is one
 of those peers. A retained peer list alone is insufficient: after a restore,
-W32Time can fall back to `Local CMOS Clock`. The profile does not configure an
-NTP server for other machines; operating one is a separate network decision.
-Keep organization-specific peer names in a target or private profile rather
-than a reusable golden-image profile.
+W32Time can fall back to `Local CMOS Clock`. After a reboot W32Time needs a
+complete sync cycle before it selects a peer, so the check waits up to two
+minutes for the transient not-yet-selected states and only then reports
+failure; a wrong peer configuration still fails immediately. The profile does
+not configure an NTP server for other machines; operating one is a separate
+network decision. Keep organization-specific peer names in a target or
+private profile rather than a reusable golden-image profile.
 
 ### `windows_update`
 
