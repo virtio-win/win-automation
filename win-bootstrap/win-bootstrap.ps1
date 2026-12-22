@@ -7765,11 +7765,36 @@ function Get-TimeSyncState {
     return [pscustomobject]@{ Ok = $true; Detail = "W32Time is using configured peer '$sourceName'." }
 }
 
+function Wait-TimeSyncPeer {
+    param(
+        [Parameter(Mandatory)] [string[]]$Peers,
+        [int]$TimeoutSeconds = 120,
+        [int]$PollSeconds = 10
+    )
+    # A freshly booted machine needs time for W32Time to select the configured
+    # peer: the post-reboot verification must not fail while the first sync is
+    # still in flight. Only the transient service/source conditions are
+    # retried; a hard configuration error surfaces immediately.
+    $transientDetails = @(
+        'W32Time is not running.',
+        'W32Time source query failed.',
+        'W32Time status query failed.',
+        'W32Time has not selected a configured NTP peer.'
+    )
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    $state = Get-TimeSyncState -Peers $Peers
+    while (-not $state.Ok -and $transientDetails -contains $state.Detail -and (Get-Date) -lt $deadline) {
+        Start-Sleep -Seconds $PollSeconds
+        $state = Get-TimeSyncState -Peers $Peers
+    }
+    return $state
+}
+
 $timeSyncPeers = Get-ConfigValue $Config @('time_sync', 'peers') @()
 $timeSyncSkip = if ($timeSyncPeers.Count -eq 0) { 'no time_sync.peers configured' } else { $null }
 
 Invoke-Step -Name 'Synchronize Windows Time with configured NTP peers' -SkipReason $timeSyncSkip -Tag 'time_sync' -Verify {
-    Get-TimeSyncState -Peers $timeSyncPeers
+    Wait-TimeSyncPeer -Peers $timeSyncPeers
 } -Action {
     $current = Get-TimeSyncState -Peers $timeSyncPeers
     if ($current.Ok) {
