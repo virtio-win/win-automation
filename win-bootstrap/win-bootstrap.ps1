@@ -7805,6 +7805,17 @@ $timeSyncSkip = if ($timeSyncPeers.Count -eq 0) { 'no time_sync.peers configured
 Invoke-Step -Name 'Synchronize Windows Time with configured NTP peers' -SkipReason $timeSyncSkip -Tag 'time_sync' -Verify {
     Wait-TimeSyncPeer -Peers $timeSyncPeers
 } -Action {
+    # Windows 11 ships W32Time as a trigger-start service: it comes up
+    # minutes after boot and stops again once idle, so a post-reboot
+    # verification can burn its whole passive budget while the peer
+    # configuration is already correct.  A machine that syncs with
+    # corporate peers must have the service running right after boot, so
+    # pin the persistent start type before the early return below; this
+    # also converges an already-synced machine whose start type predates
+    # this step.  Setting an already-automatic service is a harmless no-op
+    # that does not disturb a running instance.
+    Set-Service -Name w32time -StartupType Automatic -ErrorAction Stop
+
     $current = Get-TimeSyncState -Peers $timeSyncPeers
     if ($current.Ok) {
         Write-Host $current.Detail

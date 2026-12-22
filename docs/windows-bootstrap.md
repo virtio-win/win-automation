@@ -296,7 +296,8 @@ Every capability below is opt-in via its config key, and can also be selectively
   - Tag: `network`
   - Config: [`network`](#network)
 - **Synchronize Windows Time with configured NTP peers** — sets the
-  W32Time manual peer list, restarts W32Time, and verifies peer selection.
+  W32Time manual peer list, makes W32Time start automatically at boot,
+  restarts W32Time, and verifies peer selection.
   The post-reboot verification waits up to two minutes for W32Time to select
   a configured peer, so a first sync still in flight does not fail the step;
   a mismatched manual-peer configuration still fails immediately, and a peer
@@ -1192,11 +1193,14 @@ time_sync:
 Optional Windows Time client configuration. Supply one to eight reachable DNS
 names or IPv4 addresses; each peer is sent to W32Time with the client-mode
 `0x8` flag. Peer names cannot contain flags, ports, or whitespace. The engine
-sets the manual peer list and requests a W32Time resync. It fails the step if
-the resync fails or W32Time does not select one of the configured peers. No
-direct system-clock write is made. A large correction can still change the
-guest clock during bootstrap, so run this step before scheduling work that
-uses absolute guest deadlines.
+sets the manual peer list and requests a W32Time resync. The step also sets
+the W32Time service start type to Automatic: Windows 11 keeps the service
+trigger-started by default, coming up minutes after boot and stopping again
+when idle, which would leave a freshly rebooted machine without a running
+time client. The step fails if the resync fails or W32Time does not select
+one of the configured peers. No direct system-clock write is made. A large
+correction can still change the guest clock during bootstrap, so run this
+step before scheduling work that uses absolute guest deadlines.
 
 `-Verify` is read-only. It checks that W32Time is running, the configured
 manual peers match, the status query succeeds, and the current source is one
