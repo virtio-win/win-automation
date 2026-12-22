@@ -295,8 +295,8 @@ Every capability below is opt-in via its config key, and can also be selectively
   either right away or deferred to the next reboot via a scheduled task (applying it immediately can drop the very session bootstrap is running over); MAC is always deferred to a reboot via a registry write, never applied live.
   - Tag: `network`
   - Config: [`network`](#network)
-- **Synchronize Windows Time with configured NTP peers** — sets the
-  W32Time manual peer list, makes W32Time start automatically at boot,
+- **Synchronize Windows Time with configured NTP peers** — makes W32Time
+  start automatically at boot, sets the W32Time manual peer list,
   restarts W32Time, and verifies peer selection.
   The post-reboot verification waits up to two minutes for W32Time to select
   a configured peer, so a first sync still in flight does not fail the step;
@@ -1193,11 +1193,11 @@ time_sync:
 Optional Windows Time client configuration. Supply one to eight reachable DNS
 names or IPv4 addresses; each peer is sent to W32Time with the client-mode
 `0x8` flag. Peer names cannot contain flags, ports, or whitespace. The engine
-sets the manual peer list and requests a W32Time resync. The step also sets
-the W32Time service start type to Automatic: Windows 11 keeps the service
-trigger-started by default, coming up minutes after boot and stopping again
-when idle, which would leave a freshly rebooted machine without a running
-time client. The step fails if the resync fails or W32Time does not select
+first sets the W32Time service start type to Automatic: Windows 11 keeps the
+service trigger-started by default, coming up minutes after boot and stopping
+again when idle, which would leave a freshly rebooted machine without a
+running time client. It then sets the manual peer list and requests a W32Time
+resync. The step fails if the resync fails or W32Time does not select
 one of the configured peers. No direct system-clock write is made. A large
 correction can still change the guest clock during bootstrap, so run this
 step before scheduling work that uses absolute guest deadlines.

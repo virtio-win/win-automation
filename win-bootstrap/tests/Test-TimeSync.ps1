@@ -15,7 +15,8 @@ if ($errors) { throw ($errors -join "`n") }
 $timeSyncStatements = @($ast.EndBlock.Statements | Where-Object {
     ($_.Extent.Text -like 'Invoke-Step *' -and $_.Extent.Text -match "-Tag 'time_sync'") -or
     ($_.Name -in @('Get-TimeSyncState', 'Wait-TimeSyncPeer')) -or
-    ($_.Left.VariablePath.UserPath -in @('timeSyncPeers', 'timeSyncSkip'))
+    ($_ -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $_.Left.VariablePath.UserPath -in @('timeSyncPeers', 'timeSyncSkip'))
 })
 if ($timeSyncStatements.Count -ne 5) { throw 'Time sync statements are unavailable.' }
 $timeSyncSteps = [scriptblock]::Create(($timeSyncStatements.Extent.Text -join "`n"))
@@ -35,10 +36,17 @@ function Reset-TimeSyncFixture {
         # /query /source answers with the configured peer only after this many
         # polls, to model a first sync that is still in flight after a reboot.
         SourceConvergeAfter = 0
+        # Failure-injection knobs for the negative scenarios; the defaults
+        # keep the happy-path mocks succeeding.
+        SetServiceThrows = $false
+        ResyncExitCode = 0
         Mutations = @()
         W32tmCalls = @()
         Skipped = $false
     }
+    # Mirrors the engine's $script:StepResults so the negative scenarios can
+    # assert how Invoke-Step records a failed action.
+    $script:stepResults = @()
 }
 
 function Get-ConfigValue ($Map, $Path, $Default) {
@@ -59,6 +67,9 @@ function Get-Service {
 function Set-Service {
     param([string]$Name, [string]$StartupType, $ErrorAction)
     if ($Name -ne 'w32time' -or $StartupType -ne 'Automatic') { throw 'Unexpected Set-Service call.' }
+    # Models a machine whose W32Time service object is missing: the start-type
+    # pin fails before it mutates anything.
+    if ($script:fixture.SetServiceThrows) { throw "Cannot find any service with service name 'w32time'." }
     $script:fixture.Mutations += "set-startup:$Name=$StartupType"
     $script:fixture.StartType = $StartupType
 }
@@ -101,6 +112,10 @@ function w32tm.exe {
     if ($invocation -eq '/query /status') { return @('Stratum: 3 (Secondary reference).') }
     if ($invocation -eq '/resync /rediscover') {
         $script:fixture.Mutations += 'w32tm:resync'
+        $global:LASTEXITCODE = $script:fixture.ResyncExitCode
+        if ($script:fixture.ResyncExitCode -ne 0) {
+            return @('The computer did not resync because no time data was available.')
+        }
         return @('The command completed successfully.')
     }
     throw "Unexpected w32tm invocation: $invocation"
@@ -112,10 +127,20 @@ function Invoke-Step ($Name, $SkipReason, $Tag, [scriptblock]$Verify, [scriptblo
         $script:verifyResult = & $Verify
     }
     else {
-        & $Action
+        # Mirrors the engine: an action error is caught and recorded as a
+        # FAILED step result (Step/Status/Detail) instead of propagating.
+        try {
+            & $Action
+            $script:stepResults += [pscustomobject]@{ Step = $Name; Status = 'OK'; Detail = '' }
+        }
+        catch {
+            $script:stepResults += [pscustomobject]@{ Step = $Name; Status = 'FAILED'; Detail = $_.Exception.Message }
+        }
     }
 }
 
+# & runs the extracted scriptblock in a child scope of this function, which
+# is how its free $Config reference resolves to the parameter passed in here.
 function Invoke-Fixture ($Config) { & $timeSyncSteps }
 
 $config = @{ time_sync = @{ peers = @($script:peer) } }
@@ -195,6 +220,44 @@ if ($null -eq $script:verifyResult -or -not $script:verifyResult.Ok -or
 }
 if ($script:fixture.W32tmCalls.Count -ne 6) {
     throw 'Verify must poll source and status only until the peer is selected.'
+}
+
+# 6) Negative: a failing start-type pin (e.g. the W32Time service object is
+#    missing) must abort the step as FAILED, recorded the way the engine
+#    records step errors, before any peer configuration or resync happens.
+Reset-TimeSyncFixture
+$script:verifyMode = $false
+$script:fixture.SetServiceThrows = $true
+Invoke-Fixture $config
+if ($script:stepResults.Count -ne 1 -or
+    $script:stepResults[0].Step -ne 'Synchronize Windows Time with configured NTP peers' -or
+    $script:stepResults[0].Status -ne 'FAILED' -or
+    $script:stepResults[0].Detail -ne "Cannot find any service with service name 'w32time'.") {
+    throw 'A failing start-type pin must be recorded as a step failure.'
+}
+if ($script:fixture.Mutations.Count -or $script:fixture.W32tmCalls.Count -or
+    $script:fixture.StartType -ne 'Manual') {
+    throw 'A failing start-type pin must abort the step before touching W32Time.'
+}
+
+# 7) Negative: a failing /resync must abort the step as FAILED with the
+#    resync error before the 5x1s peer-poll loop runs. No /query call can
+#    appear: the pre-config state check returns early on the registry
+#    mismatch, and the poll loop is only reached after a successful resync.
+Reset-TimeSyncFixture
+$script:verifyMode = $false
+$script:fixture.ResyncExitCode = 1
+Invoke-Fixture $config
+if ($script:stepResults.Count -ne 1 -or
+    $script:stepResults[0].Status -ne 'FAILED' -or
+    $script:stepResults[0].Detail -ne
+    'W32Time resync failed: The computer did not resync because no time data was available.') {
+    throw 'A failing resync must be recorded as a step failure.'
+}
+if ($script:fixture.Mutations.Count -ne 4 -or
+    $script:fixture.Mutations[3] -ne 'w32tm:resync' -or
+    @($script:fixture.W32tmCalls | Where-Object { $_ -like '/query *' }).Count) {
+    throw 'A failing resync must abort the step before polling for peer selection.'
 }
 
 Write-Output 'Time sync regression checks passed.'
