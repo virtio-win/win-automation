@@ -7738,6 +7738,15 @@ function Get-TimeSyncState {
     $desiredList = (@($Peers | ForEach-Object { "$_,0x8" }) -join ' ')
     $parameters = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Services\W32Time\Parameters' -ErrorAction Stop
     $service = Get-Service -Name w32time -ErrorAction Stop
+    # The configuration is validated before any transient runtime state so a
+    # registry mismatch is never masked by a stopped service or a failing
+    # query while the caller retries transient conditions.
+    if ($null -eq $parameters.PSObject.Properties['Type'] -or
+        $parameters.Type -ne 'NTP' -or
+        $null -eq $parameters.PSObject.Properties['NtpServer'] -or
+        $parameters.NtpServer -ne $desiredList) {
+        return [pscustomobject]@{ Ok = $false; Detail = 'W32Time manual peer configuration differs.' }
+    }
     if ($service.Status -ne 'Running') {
         return [pscustomobject]@{ Ok = $false; Detail = 'W32Time is not running.' }
     }
@@ -7755,12 +7764,6 @@ function Get-TimeSyncState {
         return [pscustomobject]@{ Ok = $false; Detail = 'W32Time status query failed.' }
     }
 
-    if ($null -eq $parameters.PSObject.Properties['Type'] -or
-        $parameters.Type -ne 'NTP' -or
-        $null -eq $parameters.PSObject.Properties['NtpServer'] -or
-        $parameters.NtpServer -ne $desiredList) {
-        return [pscustomobject]@{ Ok = $false; Detail = 'W32Time manual peer configuration differs.' }
-    }
     if (-not $sourceIsPeer) {
         return [pscustomobject]@{ Ok = $false; Detail = 'W32Time has not selected a configured NTP peer.' }
     }
