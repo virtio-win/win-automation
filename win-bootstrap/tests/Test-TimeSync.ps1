@@ -172,6 +172,9 @@ $configCall = @($script:fixture.W32tmCalls | Where-Object { $_ -like '/config *'
 if ($configCall.Count -ne 1 -or $configCall[0] -notlike "/config /manualpeerlist:$($script:peerList) *") {
     throw 'Apply must send the configured peers to w32tm /config.'
 }
+if ($script:stepResults.Count -ne 1 -or $script:stepResults[0].Status -ne 'OK') {
+    throw 'Apply must record exactly one successful time_sync step.'
+}
 
 # 3) Trigger-start machine whose sync is otherwise already correct: apply
 #    must still converge the start type without reconfiguring or resyncing.
@@ -185,6 +188,9 @@ if ($script:fixture.Mutations.Count -ne 1 -or
     $script:fixture.StartType -ne 'Automatic' -or
     @($script:fixture.W32tmCalls | Where-Object { $_ -notlike '/query *' }).Count) {
     throw 'Apply must converge the start type on an already-synced machine without touching its configuration.'
+}
+if ($script:stepResults.Count -ne 1 -or $script:stepResults[0].Status -ne 'OK') {
+    throw 'An already-synced apply must record exactly one successful time_sync step.'
 }
 
 # 4) Idempotency: re-running apply with the start type already Automatic
@@ -200,6 +206,11 @@ if ($script:fixture.Mutations.Count -ne 2 -or
     $script:fixture.StartType -ne 'Automatic' -or
     @($script:fixture.W32tmCalls | Where-Object { $_ -notlike '/query *' }).Count) {
     throw 'Re-applying on an automatic, synced machine must stay a harmless no-op.'
+}
+if ($script:stepResults.Count -ne 2 -or
+    $script:stepResults[0].Status -ne 'OK' -or
+    $script:stepResults[1].Status -ne 'OK') {
+    throw 'Each idempotent apply must record one successful time_sync step.'
 }
 
 # 5) Verify must stay read-only: it only polls through the transient
