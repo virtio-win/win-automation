@@ -6676,9 +6676,8 @@ else {
         $userName = Get-ConfigValue $entry @('name')
         $userDisabled = Get-ConfigValue $entry @('disabled') $false
         $completeSetupOnFirstLogin = Get-ConfigValue $entry @('complete_setup_on_first_login') $true
-        $userScopeAppsForLogin = @()
-        if (-not $appsDisabled) {
-            $userScopeAppsForLogin = @($apps | Where-Object {
+        $userScopeAppsForLogin = if ($appsDisabled) { @() } else {
+            @($apps | Where-Object {
                 (Get-ConfigValue $_ @('scope') 'machine') -eq 'user' -and -not (Get-ConfigValue $_ @('disabled') $false)
             } | ForEach-Object {
                 [pscustomobject]@{
