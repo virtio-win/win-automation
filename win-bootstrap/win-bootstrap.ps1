@@ -6678,7 +6678,10 @@ else {
         $completeSetupOnFirstLogin = Get-ConfigValue $entry @('complete_setup_on_first_login') $true
         $userScopeAppsForLogin = if ($appsDisabled) { @() } else {
             @($apps | Where-Object {
-                (Get-ConfigValue $_ @('scope') 'machine') -eq 'user' -and -not (Get-ConfigValue $_ @('disabled') $false)
+                $packagePlatforms = Get-ConfigValue $_ @('platforms') @()
+                (Get-ConfigValue $_ @('scope') 'machine') -eq 'user' -and
+                    -not (Get-ConfigValue $_ @('disabled') $false) -and
+                    -not ($packagePlatforms.Count -gt 0 -and ($packagePlatforms -notcontains $Arch))
             } | ForEach-Object {
                 [pscustomobject]@{
                     Id              = Get-ConfigValue $_ @('id')
@@ -6712,6 +6715,49 @@ else {
             [pscustomobject]@{ Ok = $exists; Detail = if ($exists) { "task '$taskName' is already scheduled" } else { "task '$taskName' does not exist yet" } }
         } -Action {
             Register-FirstLoginTask -UserName $userName -Apps $userScopeAppsForLogin
+        }
+
+        # If an earlier run registered the first-login task and a later run
+        # sets apps.disabled, the scheduling step above skips and leaves that
+        # task (and its generated script) behind. The script has the app list
+        # baked in, so the stale task would keep installing it at every logon.
+        # Clean up only the retry-pending case: once the completion marker
+        # exists the task is a harmless no-op and is left alone.
+        #
+        # Invoke-Step evaluates a -SkipReason scriptblock even under -Verify
+        # (the effectiveSkipReason check runs before its VerifyMode guard),
+        # so the skip expression must stay read-only. All mutation lives in
+        # -Action.
+        $firstLoginTaskName = "win-bootstrap-first-login-$userName"
+        $firstLoginBaseDir = 'C:\ProgramData\win-bootstrap'
+        $firstLoginScriptPath = Join-Path $firstLoginBaseDir "first-login-$userName.ps1"
+        $firstLoginMarkerPath = Join-Path $firstLoginBaseDir "first-login-$userName.done"
+
+        Invoke-Step -Name "Clean up stale first-login setup for local user '$userName'" -SkipReason {
+            if (-not $appsDisabled) {
+                return "'apps.disabled' is not set"
+            }
+            if (-not (Get-ScheduledTask -TaskName $firstLoginTaskName -ErrorAction SilentlyContinue)) {
+                return "no first-login task is scheduled for '$userName'"
+            }
+            if (Test-Path $firstLoginMarkerPath) {
+                return "first-login setup for '$userName' already completed"
+            }
+            return $null
+        } -Tag 'first_login' -Verify {
+            $task = Get-ScheduledTask -TaskName $firstLoginTaskName -ErrorAction SilentlyContinue
+            $taskState = if ($task) { $task.State } else { 'Absent' }
+            [pscustomobject]@{
+                Ok = (-not $task)
+                Detail = if ($task) { "stale first-login task '$firstLoginTaskName' still exists (state: $taskState)" } else { "first-login task '$firstLoginTaskName' does not exist" }
+            }
+        } -Action {
+            if (-not $appsDisabled) { return }
+            if (-not (Get-ScheduledTask -TaskName $firstLoginTaskName -ErrorAction SilentlyContinue)) { return }
+            if (Test-Path $firstLoginMarkerPath) { return }
+            Unregister-ScheduledTask -TaskName $firstLoginTaskName -Confirm:$false -ErrorAction SilentlyContinue
+            Remove-Item -Path $firstLoginScriptPath -Force -ErrorAction SilentlyContinue
+            Write-Host "Removed stale first-login task '$firstLoginTaskName' and script '$firstLoginScriptPath'."
         }
     }
 }
