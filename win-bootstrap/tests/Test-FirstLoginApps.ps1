@@ -22,6 +22,30 @@ function Get-AssignmentStatement($Name) {
     $found[0]
 }
 
+function Get-InvokeStepCommand($NamePattern) {
+    $found = @($ast.EndBlock.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -eq 'Invoke-Step' -and
+        $node.Extent.Text -match $NamePattern
+    }, $true))
+    if ($found.Count -ne 1) { throw "Expected exactly one Invoke-Step matching '$NamePattern' in the engine." }
+    $found[0]
+}
+
+function Get-StepArgument($Command, [string]$ParameterName) {
+    $elements = @($Command.CommandElements)
+    for ($i = 0; $i -lt $elements.Count; $i++) {
+        $element = $elements[$i]
+        if ($element -is [System.Management.Automation.Language.CommandParameterAst] -and
+            $element.ParameterName -eq $ParameterName) {
+            if ($i + 1 -ge $elements.Count) { return $null }
+            return $elements[$i + 1]
+        }
+    }
+    return $null
+}
+
 $selectionStatement = Get-AssignmentStatement 'userScopeAppsForLogin'
 $skipStatement = Get-AssignmentStatement 'firstLoginSkip'
 if ($selectionStatement.Extent.Text -notlike '$userScopeAppsForLogin = if ($appsDisabled)*') {
@@ -33,12 +57,24 @@ if ($selectionStatement.Extent.Text -notlike '$userScopeAppsForLogin = if ($apps
 $selectionProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + '$userScopeAppsForLogin')
 
 function Get-ConfigValue ($Map, $Path, $Default) {
-    $node = $Map
-    foreach ($key in $Path) {
-        if ($null -eq $node) { return $Default }
-        $node = $node[$key]
+    # Mirrors the engine's Get-ConfigValue, including preserving 0/1-element
+    # arrays so the platforms predicate can read .Count under StrictMode.
+    $current = $Map
+    $resolved = $true
+    foreach ($segment in $Path) {
+        if ($current -isnot [System.Collections.IDictionary] -or -not $current.Contains($segment)) {
+            $resolved = $false
+            break
+        }
+        $current = $current[$segment]
     }
-    if ($null -eq $node) { $Default } else { $node }
+    if (-not $resolved -or $null -eq $current) {
+        $current = $Default
+    }
+    if ($current -is [array]) {
+        return , $current
+    }
+    return $current
 }
 
 $apps = @(
@@ -50,6 +86,9 @@ $apps = @(
 $localUsersDisabled = $false
 $userDisabled = $false
 $completeSetupOnFirstLogin = $true
+# Fixed architecture for the platform-filter probes; the engine resolves the
+# real value from $env:PROCESSOR_ARCHITECTURE at runtime.
+$Arch = 'x64'
 
 $appsDisabled = $true
 $captured = & $selectionProbe
@@ -80,6 +119,38 @@ $skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $ski
 $capturedSkip = & $skipProbe
 if ($null -ne $capturedSkip) {
     throw "An enabled app list with user-scope apps must not skip, got '$capturedSkip'."
+}
+
+# Platform filtering mirrors the machine-level install step: a user-scope app
+# whose platforms exclude the current architecture must not be scheduled into
+# the first-login task, while matching or unrestricted apps stay.
+$apps = @(
+    @{ id = 'Vendor.UserAppArmOnly'; scope = 'user'; platforms = @('arm64') },
+    @{ id = 'Vendor.UserAppX64'; scope = 'user'; platforms = @('x64') },
+    @{ id = 'Vendor.UserAppAnyArch'; scope = 'user' }
+)
+$appsDisabled = $false
+$captured = & $selectionProbe
+$selected = @($captured)
+if ($selected.Count -ne 2 -or
+    $selected[0].Id -ne 'Vendor.UserAppX64' -or
+    $selected[1].Id -ne 'Vendor.UserAppAnyArch') {
+    throw 'The first-login selection must exclude apps whose platforms do not include $Arch.'
+}
+
+# When every user-scope app is excluded by platforms, the selection is empty
+# and the skip chain reports the no-user-apps reason.
+$apps = @(
+    @{ id = 'Vendor.UserAppArmOnly'; scope = 'user'; platforms = @('arm64') }
+)
+$captured = & $selectionProbe
+if ($null -ne $captured -and @($captured).Count -ne 0) {
+    throw 'An app excluded by platforms must yield an empty selection.'
+}
+$skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
+$capturedSkip = & $skipProbe
+if ($capturedSkip -ne "no 'scope: user' apps configured") {
+    throw "A platform-excluded user-scope app must report the no-user-apps skip reason, got '$capturedSkip'."
 }
 
 # Enabled with exactly one user-scope app: pipeline unrolling makes the
@@ -119,6 +190,163 @@ $skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $ski
 $capturedSkip = & $skipProbe
 if ($capturedSkip -ne "no 'scope: user' apps configured") {
     throw "Enabled with no user-scope apps must report the no-user-apps skip reason, got '$capturedSkip'."
+}
+
+# ---------------------------------------------------------------------------
+# Stale first-login task cleanup when apps.disabled is set after an earlier run
+# ---------------------------------------------------------------------------
+$cleanupStep = Get-InvokeStepCommand 'Clean up stale first-login setup'
+$cleanupSkipAst = Get-StepArgument $cleanupStep 'SkipReason'
+$cleanupVerifyAst = Get-StepArgument $cleanupStep 'Verify'
+$cleanupActionAst = Get-StepArgument $cleanupStep 'Action'
+if (-not $cleanupSkipAst -or -not $cleanupVerifyAst -or -not $cleanupActionAst) {
+    throw 'The stale first-login cleanup step must define SkipReason, Verify, and Action blocks.'
+}
+# Purity pin: Invoke-Step evaluates the skip expression even under -Verify,
+# before its VerifyMode guard, so the skip expression must never mutate.
+if ($cleanupSkipAst.Extent.Text -match 'Unregister-ScheduledTask' -or
+    $cleanupSkipAst.Extent.Text -match 'Remove-Item') {
+    throw 'The cleanup skip expression must stay side-effect-free; mutation belongs only in -Action.'
+}
+if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
+    $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
+    throw 'The cleanup action must unregister the stale task and remove its generated script.'
+}
+$cleanupSkipProbe = $cleanupSkipAst.GetScriptBlock()
+$cleanupVerifyProbe = $cleanupVerifyAst.GetScriptBlock()
+$cleanupActionProbe = $cleanupActionAst.GetScriptBlock()
+
+# Reuse the engine's own path/name composition so the probes verify the real
+# task name, script path, and marker path rather than a test-local guess.
+$cleanupFixtureProbe = [scriptblock]::Create(
+    (Get-AssignmentStatement 'firstLoginTaskName').Extent.Text + "`n" +
+    (Get-AssignmentStatement 'firstLoginBaseDir').Extent.Text + "`n" +
+    (Get-AssignmentStatement 'firstLoginScriptPath').Extent.Text + "`n" +
+    (Get-AssignmentStatement 'firstLoginMarkerPath').Extent.Text
+)
+$userName = 'alice'
+. $cleanupFixtureProbe
+$expectedTaskName = 'win-bootstrap-first-login-alice'
+$expectedBaseDir = 'C:\ProgramData\win-bootstrap'
+$expectedScriptPath = Join-Path $expectedBaseDir 'first-login-alice.ps1'
+$expectedMarkerPath = Join-Path $expectedBaseDir 'first-login-alice.done'
+if ($firstLoginTaskName -ne $expectedTaskName -or
+    $firstLoginBaseDir -ne $expectedBaseDir -or
+    $firstLoginScriptPath -ne $expectedScriptPath -or
+    $firstLoginMarkerPath -ne $expectedMarkerPath) {
+    throw 'The cleanup step must mirror Register-FirstLoginTask task/script/marker composition.'
+}
+$script:ExpectedMarkerPath = $firstLoginMarkerPath
+
+# Mock every mutating/environment-dependent command used by the extracted
+# blocks; no real scheduled task or file is touched.
+$script:CleanupCalls = [System.Collections.Generic.List[object]]::new()
+$script:TaskExists = $false
+$script:MarkerExists = $false
+
+function Get-ScheduledTask {
+    [CmdletBinding()]
+    param([string]$TaskName)
+    if ($script:TaskExists) {
+        [pscustomobject]@{ TaskName = $TaskName; State = 'Ready' }
+    } else {
+        $null
+    }
+}
+
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$Path)
+    if ($Path -eq $script:ExpectedMarkerPath) { return $script:MarkerExists }
+    return $false
+}
+
+function Unregister-ScheduledTask {
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$TaskName)
+    $script:CleanupCalls.Add([pscustomobject]@{ Command = 'Unregister-ScheduledTask'; TaskName = $TaskName })
+}
+
+function Remove-Item {
+    [CmdletBinding()]
+    param([string]$Path, [switch]$Force)
+    $script:CleanupCalls.Add([pscustomobject]@{ Command = 'Remove-Item'; Path = $Path })
+}
+
+# (a) appsDisabled + task exists + marker absent: cleanup runs with the
+# expected task name and generated script path.
+$appsDisabled = $true
+$script:TaskExists = $true
+$script:MarkerExists = $false
+$script:CleanupCalls.Clear()
+$cleanupReason = & $cleanupSkipProbe
+if ($null -ne $cleanupReason) {
+    throw "An incomplete stale first-login task must not be skipped, got '$cleanupReason'."
+}
+& $cleanupActionProbe
+$unregisterCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Unregister-ScheduledTask' })
+$removeCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Remove-Item' })
+if ($unregisterCalls.Count -ne 1 -or $unregisterCalls[0].TaskName -ne $expectedTaskName) {
+    throw 'The cleanup action must unregister the stale first-login task with the expected name.'
+}
+if ($removeCalls.Count -ne 1 -or $removeCalls[0].Path -ne $expectedScriptPath) {
+    throw 'The cleanup action must remove the generated first-login script with the expected path.'
+}
+
+# (b) marker present: the completed task is a harmless no-op, so the step
+# skips and the action must not mutate anything even if invoked directly.
+$script:TaskExists = $true
+$script:MarkerExists = $true
+$script:CleanupCalls.Clear()
+$cleanupReason = & $cleanupSkipProbe
+if (-not $cleanupReason) {
+    throw 'A completed first-login task must be skipped.'
+}
+& $cleanupActionProbe
+if ($script:CleanupCalls.Count -ne 0) {
+    throw 'The cleanup action must not mutate a completed first-login task.'
+}
+
+# (c) task absent: nothing to clean up.
+$script:TaskExists = $false
+$script:MarkerExists = $false
+$script:CleanupCalls.Clear()
+$cleanupReason = & $cleanupSkipProbe
+if (-not $cleanupReason) {
+    throw 'A missing first-login task must be skipped.'
+}
+& $cleanupActionProbe
+if ($script:CleanupCalls.Count -ne 0) {
+    throw 'The cleanup action must not mutate when the first-login task is absent.'
+}
+
+# (d) apps.disabled not set: the scheduling step owns the task, cleanup skips.
+$appsDisabled = $false
+$script:TaskExists = $true
+$script:MarkerExists = $false
+$script:CleanupCalls.Clear()
+$cleanupReason = & $cleanupSkipProbe
+if (-not $cleanupReason) {
+    throw 'Cleanup must be skipped when apps.disabled is not set.'
+}
+& $cleanupActionProbe
+if ($script:CleanupCalls.Count -ne 0) {
+    throw 'The cleanup action must not mutate when apps.disabled is not set.'
+}
+
+# The verify block is read-only and reports the stale task's existence/state.
+$appsDisabled = $true
+$script:TaskExists = $true
+$script:MarkerExists = $false
+$script:CleanupCalls.Clear()
+$verifyResult = & $cleanupVerifyProbe
+if (-not $verifyResult -or
+    $verifyResult.Detail -notmatch [regex]::Escape($expectedTaskName) -or
+    $verifyResult.Detail -notmatch 'Ready') {
+    throw 'The cleanup verify block must report the stale task and its state.'
+}
+if ($script:CleanupCalls.Count -ne 0) {
+    throw 'The cleanup verify block must stay read-only.'
 }
 
 Write-Output 'First-login app scheduling regression checks passed.'
