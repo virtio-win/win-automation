@@ -3285,6 +3285,24 @@ function Initialize-UserProfile {
     return [bool](Resolve-RealUserProfilePath -UserName $UserName)
 }
 
+function Get-FirstLoginArtifact {
+    # Single source of truth for the first-login task name and its on-disk
+    # artifacts. Register-FirstLoginTask and the stale-task cleanup step must
+    # agree on these values; keeping the composition here prevents a future
+    # rename on one side from silently leaving the other side stale.
+    param(
+        [Parameter(Mandatory)] [string]$UserName
+    )
+    $baseDirectory = 'C:\ProgramData\win-bootstrap'
+    [pscustomobject]@{
+        TaskName      = "win-bootstrap-first-login-$UserName"
+        BaseDirectory = $baseDirectory
+        ScriptPath    = Join-Path $baseDirectory "first-login-$UserName.ps1"
+        LogPath       = Join-Path $baseDirectory "first-login-$UserName.log"
+        MarkerPath    = Join-Path $baseDirectory "first-login-$UserName.done"
+    }
+}
+
 function Register-FirstLoginTask {
     # 'scope: user' winget installs can only ever succeed in the target
     # account's own real interactive session (a batch logon, as used by
@@ -3307,9 +3325,10 @@ function Register-FirstLoginTask {
         # Each entry: @{ Id = 'Publisher.App'; DesktopShortcut = $true/$false }
         [Parameter(Mandatory)] [pscustomobject[]]$Apps
     )
-    $taskName = "win-bootstrap-first-login-$UserName"
-    $baseDir = 'C:\ProgramData\win-bootstrap'
-    $markerPath = Join-Path $baseDir "first-login-$UserName.done"
+    $artifact = Get-FirstLoginArtifact -UserName $UserName
+    $taskName = $artifact.TaskName
+    $baseDir = $artifact.BaseDirectory
+    $markerPath = $artifact.MarkerPath
     if (Test-Path $markerPath) {
         Write-Host "First-login setup for '$UserName' already completed (marker file present), skipping."
         return
@@ -3324,8 +3343,8 @@ function Register-FirstLoginTask {
     $taskAlreadyExists = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
 
     if (-not (Test-Path $baseDir)) { New-Item -ItemType Directory -Path $baseDir -Force | Out-Null }
-    $scriptPath = Join-Path $baseDir "first-login-$UserName.ps1"
-    $logPath = Join-Path $baseDir "first-login-$UserName.log"
+    $scriptPath = $artifact.ScriptPath
+    $logPath = $artifact.LogPath
     $appsLiteral = ($Apps | ForEach-Object { "@{ Id = '$($_.Id)'; DesktopShortcut = `$$($_.DesktopShortcut) }" }) -join ', '
     $appIdsDisplay = ($Apps | ForEach-Object { $_.Id }) -join ', '
 
@@ -6728,10 +6747,10 @@ else {
         # (the effectiveSkipReason check runs before its VerifyMode guard),
         # so the skip expression must stay read-only. All mutation lives in
         # -Action.
-        $firstLoginTaskName = "win-bootstrap-first-login-$userName"
-        $firstLoginBaseDir = 'C:\ProgramData\win-bootstrap'
-        $firstLoginScriptPath = Join-Path $firstLoginBaseDir "first-login-$userName.ps1"
-        $firstLoginMarkerPath = Join-Path $firstLoginBaseDir "first-login-$userName.done"
+        $firstLoginArtifact = Get-FirstLoginArtifact -UserName $userName
+        $firstLoginTaskName = $firstLoginArtifact.TaskName
+        $firstLoginScriptPath = $firstLoginArtifact.ScriptPath
+        $firstLoginMarkerPath = $firstLoginArtifact.MarkerPath
 
         Invoke-Step -Name "Clean up stale first-login setup for local user '$userName'" -SkipReason {
             if (-not $appsDisabled) {

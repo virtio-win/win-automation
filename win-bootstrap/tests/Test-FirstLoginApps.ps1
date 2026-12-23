@@ -33,6 +33,35 @@ function Get-InvokeStepCommand($NamePattern) {
     $found[0]
 }
 
+function Get-FunctionDefinitionAst($Name) {
+    $found = @($ast.EndBlock.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FunctionDefinitionAst] -and
+        $node.Name -eq $Name
+    }, $true))
+    if ($found.Count -ne 1) { throw "Expected exactly one function '$Name' in the engine." }
+    $found[0]
+}
+
+function Get-CommandAstNamed($Root, $Name) {
+    @($Root.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst] -and
+        $node.GetCommandName() -eq $Name
+    }, $true))
+}
+
+function Get-FunctionAssignmentStatement($FunctionAst, $Name) {
+    $found = @($FunctionAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+        $node.Left -is [System.Management.Automation.Language.VariableExpressionAst] -and
+        $node.Left.VariablePath.UserPath -eq $Name
+    }, $true))
+    if ($found.Count -ne 1) { throw "Expected exactly one '$Name' assignment in $($FunctionAst.Name)." }
+    $found[0]
+}
+
 function Get-StepArgument($Command, [string]$ParameterName) {
     $elements = @($Command.CommandElements)
     for ($i = 0; $i -lt $elements.Count; $i++) {
@@ -202,11 +231,22 @@ $cleanupActionAst = Get-StepArgument $cleanupStep 'Action'
 if (-not $cleanupSkipAst -or -not $cleanupVerifyAst -or -not $cleanupActionAst) {
     throw 'The stale first-login cleanup step must define SkipReason, Verify, and Action blocks.'
 }
-# Purity pin: Invoke-Step evaluates the skip expression even under -Verify,
-# before its VerifyMode guard, so the skip expression must never mutate.
-if ($cleanupSkipAst.Extent.Text -match 'Unregister-ScheduledTask' -or
-    $cleanupSkipAst.Extent.Text -match 'Remove-Item') {
-    throw 'The cleanup skip expression must stay side-effect-free; mutation belongs only in -Action.'
+# Allowlist purity pin: Invoke-Step evaluates the skip expression even under
+# -Verify, before its VerifyMode guard, so the skip may only invoke read-only
+# commands. Control flow, string returns, and variable references are fine;
+# every CommandAst must be one of these. Dynamic invocation is reported as a
+# synthetic name so it cannot slip past the allowlist.
+$cleanupSkipCommands = @($cleanupSkipAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.CommandAst]
+}, $true) | ForEach-Object {
+    $commandName = $_.GetCommandName()
+    if ([string]::IsNullOrEmpty($commandName)) { '<dynamic command>' } else { $commandName }
+} | Sort-Object -Unique)
+$allowedCleanupSkipCommands = @('Get-ScheduledTask', 'Test-Path')
+$unexpectedCleanupSkipCommands = @($cleanupSkipCommands | Where-Object { $allowedCleanupSkipCommands -notcontains $_ })
+if ($unexpectedCleanupSkipCommands.Count -ne 0) {
+    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; allowed commands are $($allowedCleanupSkipCommands -join ', '), but found: $($unexpectedCleanupSkipCommands -join ', ')."
 }
 if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
@@ -229,22 +269,66 @@ $cleanupSkipProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupSkipA
 $cleanupVerifyProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupVerifyAst))
 $cleanupActionProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupActionAst))
 
-# Reuse the engine's own path/name composition so the probes verify the real
-# task name, script path, and marker path rather than a test-local guess.
+# Reuse the engine's own first-login artifact helper so the probes verify the
+# real composition rather than a test-local guess. Both the registration
+# function and the cleanup step must reference the shared helper; otherwise a
+# Register-side rename could silently leave the cleanup on stale paths.
+$artifactHelperAst = Get-FunctionDefinitionAst 'Get-FirstLoginArtifact'
+$artifactHelperProbe = [scriptblock]::Create($artifactHelperAst.Extent.Text)
+. $artifactHelperProbe
+$artifactProbe = Get-FirstLoginArtifact -UserName 'alice'
+$expectedTaskName = 'win-bootstrap-first-login-alice'
+$expectedBaseDir = 'C:\ProgramData\win-bootstrap'
+$expectedScriptPath = Join-Path $expectedBaseDir 'first-login-alice.ps1'
+$expectedLogPath = Join-Path $expectedBaseDir 'first-login-alice.log'
+$expectedMarkerPath = Join-Path $expectedBaseDir 'first-login-alice.done'
+if ($artifactProbe.TaskName -ne $expectedTaskName -or
+    $artifactProbe.BaseDirectory -ne $expectedBaseDir -or
+    $artifactProbe.ScriptPath -ne $expectedScriptPath -or
+    $artifactProbe.LogPath -ne $expectedLogPath -or
+    $artifactProbe.MarkerPath -ne $expectedMarkerPath) {
+    throw 'Get-FirstLoginArtifact must preserve the first-login task/script/log/marker composition.'
+}
+
+$registerFunctionAst = Get-FunctionDefinitionAst 'Register-FirstLoginTask'
+if (@(Get-CommandAstNamed $registerFunctionAst 'Get-FirstLoginArtifact').Count -ne 1) {
+    throw 'Register-FirstLoginTask must obtain its task/script/marker paths from Get-FirstLoginArtifact.'
+}
+# Execute the registration's own composition assignments so a Register-side
+# change to any task/script/log/marker value is caught, not just removal of the
+# helper call.
+$registerCompositionProbe = [scriptblock]::Create(
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'artifact').Extent.Text + "`n" +
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'taskName').Extent.Text + "`n" +
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'baseDir').Extent.Text + "`n" +
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'scriptPath').Extent.Text + "`n" +
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'logPath').Extent.Text + "`n" +
+    (Get-FunctionAssignmentStatement $registerFunctionAst 'markerPath').Extent.Text + "`n" +
+    '[pscustomobject]@{ TaskName = $taskName; BaseDirectory = $baseDir; ScriptPath = $scriptPath; LogPath = $logPath; MarkerPath = $markerPath }'
+)
+$UserName = 'alice'
+$registerComposition = & $registerCompositionProbe
+if ($registerComposition.TaskName -ne $expectedTaskName -or
+    $registerComposition.BaseDirectory -ne $expectedBaseDir -or
+    $registerComposition.ScriptPath -ne $expectedScriptPath -or
+    $registerComposition.LogPath -ne $expectedLogPath -or
+    $registerComposition.MarkerPath -ne $expectedMarkerPath) {
+    throw 'Register-FirstLoginTask must derive its task/script/log/marker paths from Get-FirstLoginArtifact.'
+}
+$cleanupArtifactAssignment = Get-AssignmentStatement 'firstLoginArtifact'
+if (@(Get-CommandAstNamed $cleanupArtifactAssignment 'Get-FirstLoginArtifact').Count -ne 1) {
+    throw 'The stale first-login cleanup must obtain its task/script/marker paths from Get-FirstLoginArtifact.'
+}
+
 $cleanupFixtureProbe = [scriptblock]::Create(
+    $cleanupArtifactAssignment.Extent.Text + "`n" +
     (Get-AssignmentStatement 'firstLoginTaskName').Extent.Text + "`n" +
-    (Get-AssignmentStatement 'firstLoginBaseDir').Extent.Text + "`n" +
     (Get-AssignmentStatement 'firstLoginScriptPath').Extent.Text + "`n" +
     (Get-AssignmentStatement 'firstLoginMarkerPath').Extent.Text
 )
 $userName = 'alice'
 . $cleanupFixtureProbe
-$expectedTaskName = 'win-bootstrap-first-login-alice'
-$expectedBaseDir = 'C:\ProgramData\win-bootstrap'
-$expectedScriptPath = Join-Path $expectedBaseDir 'first-login-alice.ps1'
-$expectedMarkerPath = Join-Path $expectedBaseDir 'first-login-alice.done'
 if ($firstLoginTaskName -ne $expectedTaskName -or
-    $firstLoginBaseDir -ne $expectedBaseDir -or
     $firstLoginScriptPath -ne $expectedScriptPath -or
     $firstLoginMarkerPath -ne $expectedMarkerPath) {
     throw 'The cleanup step must mirror Register-FirstLoginTask task/script/marker composition.'
