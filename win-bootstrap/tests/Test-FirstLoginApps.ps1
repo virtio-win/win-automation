@@ -212,9 +212,9 @@ if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
     throw 'The cleanup action must unregister the stale task and remove its generated script.'
 }
-$cleanupSkipProbe = [scriptblock]::Create($cleanupSkipAst.Extent.Text)
-$cleanupVerifyProbe = [scriptblock]::Create($cleanupVerifyAst.Extent.Text)
-$cleanupActionProbe = [scriptblock]::Create($cleanupActionAst.Extent.Text)
+$cleanupSkipProbe = [scriptblock]::Create($cleanupSkipAst.Body.Extent.Text)
+$cleanupVerifyProbe = [scriptblock]::Create($cleanupVerifyAst.Body.Extent.Text)
+$cleanupActionProbe = [scriptblock]::Create($cleanupActionAst.Body.Extent.Text)
 
 # Reuse the engine's own path/name composition so the probes verify the real
 # task name, script path, and marker path rather than a test-local guess.
