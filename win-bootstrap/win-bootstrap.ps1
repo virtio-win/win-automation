@@ -6686,11 +6686,13 @@ else {
                 }
             })
         }
-        # Under Windows PowerShell an empty pipeline assigns $null, not an
-        # empty array. The apps.disabled skip branch below fires before the
-        # selection is consumed; the count check first tests $null and then
-        # wraps the value in @() so the enabled-but-empty case stays
-        # null-safe under Set-StrictMode.
+        # PowerShell pipeline semantics, not the PowerShell version, collapse an
+        # empty result to $null and a one-object result to the bare object.
+        # Reading .Count without the guard can throw under
+        # Set-StrictMode -Version Latest; the throw is from strict mode, not
+        # the PowerShell version. The $null -eq short-circuit and @() wrap
+        # on the count check keep empty, one-object, and many-object cases
+        # safe.
 
         $firstLoginSkip = if ($localUsersDisabled) {
             "'local_users.disabled' is set to true"

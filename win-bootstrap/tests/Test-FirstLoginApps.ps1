@@ -82,6 +82,26 @@ if ($null -ne $capturedSkip) {
     throw "An enabled app list with user-scope apps must not skip, got '$capturedSkip'."
 }
 
+# Enabled with exactly one user-scope app: pipeline unrolling makes the
+# selection a bare app object rather than an array. The skip probe must let
+# @($userScopeAppsForLogin).Count see one item and fall through without a
+# skip under Set-StrictMode -Version Latest.
+$apps = @(
+    @{ id = 'Vendor.MachineApp' },
+    @{ id = 'Vendor.OnlyUserApp'; scope = 'user'; desktop_shortcut = $true }
+)
+$appsDisabled = $false
+$captured = & $selectionProbe
+if ($captured -is [array] -or $captured -isnot [pscustomobject] -or
+    $captured.Id -ne 'Vendor.OnlyUserApp' -or $captured.DesktopShortcut -ne $true) {
+    throw 'Exactly one enabled user-scope app must yield that single app object, not an array.'
+}
+$skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
+$capturedSkip = & $skipProbe
+if ($null -ne $capturedSkip) {
+    throw "Exactly one enabled user-scope app must not skip, got '$capturedSkip'."
+}
+
 # Enabled but with only machine-scope or per-app-disabled entries: the
 # selection's empty @() result unrolls to $null in Windows PowerShell. The
 # skip chain must stay null-safe under Set-StrictMode and report the
