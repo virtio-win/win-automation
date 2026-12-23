@@ -6687,8 +6687,10 @@ else {
             })
         }
         # Under Windows PowerShell an empty pipeline assigns $null, not an
-        # empty array; the skip chain below fires before the selection is
-        # consumed, so this is intentional.
+        # empty array. The apps.disabled skip branch below fires before the
+        # selection is consumed; the count check first tests $null and then
+        # wraps the value in @() so the enabled-but-empty case stays
+        # null-safe under Set-StrictMode.
 
         $firstLoginSkip = if ($localUsersDisabled) {
             "'local_users.disabled' is set to true"
@@ -6698,7 +6700,7 @@ else {
             "'complete_setup_on_first_login: false' for user '$userName'"
         } elseif ($appsDisabled) {
             "'apps.disabled' is set to true"
-        } elseif ($userScopeAppsForLogin.Count -eq 0) {
+        } elseif ($null -eq $userScopeAppsForLogin -or @($userScopeAppsForLogin).Count -eq 0) {
             "no 'scope: user' apps configured"
         } else { $null }
 

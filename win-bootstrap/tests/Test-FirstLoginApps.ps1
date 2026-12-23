@@ -1,8 +1,10 @@
 # Isolated regression checks for first-login scheduling of scope:user apps.
-# Run with pwsh -NoProfile -File win-bootstrap/tests/Test-FirstLoginApps.ps1.
+# Run with Windows PowerShell 5.1 (the engine's target):
+#   powershell.exe -NoProfile -File win-bootstrap/tests/Test-FirstLoginApps.ps1
 # The selection and skip-reason statements are extracted from the real engine
 # and run against a synthetic app list; no scheduled tasks are registered.
 $ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
 $path = Join-Path (Split-Path $PSScriptRoot) 'win-bootstrap.ps1'
 $tokens = $null
 $errors = $null
@@ -78,6 +80,25 @@ $skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $ski
 $capturedSkip = & $skipProbe
 if ($null -ne $capturedSkip) {
     throw "An enabled app list with user-scope apps must not skip, got '$capturedSkip'."
+}
+
+# Enabled but with only machine-scope or per-app-disabled entries: the
+# selection's empty @() result unrolls to $null in Windows PowerShell. The
+# skip chain must stay null-safe under Set-StrictMode and report the
+# "no 'scope: user' apps configured" reason instead of crashing.
+$apps = @(
+    @{ id = 'Vendor.MachineApp' },
+    @{ id = 'Vendor.DisabledUserApp'; scope = 'user'; disabled = $true }
+)
+$appsDisabled = $false
+$captured = & $selectionProbe
+if ($null -ne $captured -and @($captured).Count -ne 0) {
+    throw 'An enabled app list without user-scope apps must yield an empty selection.'
+}
+$skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
+$capturedSkip = & $skipProbe
+if ($capturedSkip -ne "no 'scope: user' apps configured") {
+    throw "Enabled with no user-scope apps must report the no-user-apps skip reason, got '$capturedSkip'."
 }
 
 Write-Output 'First-login app scheduling regression checks passed.'
