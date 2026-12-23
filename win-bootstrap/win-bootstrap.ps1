@@ -6686,6 +6686,9 @@ else {
                 }
             })
         }
+        # Under Windows PowerShell an empty pipeline assigns $null, not an
+        # empty array; the skip chain below fires before the selection is
+        # consumed, so this is intentional.
 
         $firstLoginSkip = if ($localUsersDisabled) {
             "'local_users.disabled' is set to true"

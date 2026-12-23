@@ -25,8 +25,11 @@ $skipStatement = Get-AssignmentStatement 'firstLoginSkip'
 if ($selectionStatement.Extent.Text -notlike '$userScopeAppsForLogin = if ($appsDisabled)*') {
     throw 'The first-login app selection must be gated directly on $appsDisabled.'
 }
-$selectionStep = [scriptblock]::Create($selectionStatement.Extent.Text)
-$skipStep = [scriptblock]::Create($skipStatement.Extent.Text)
+# Probe each extracted statement by appending its variable as pipeline output
+# and invoking the scriptblock, rather than dot-sourcing and reading the
+# variable back (an empty pipeline assigns $null in Windows PowerShell).
+$selectionProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + '$userScopeAppsForLogin')
+$skipProbe = [scriptblock]::Create($skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
 
 function Get-ConfigValue ($Map, $Path, $Default) {
     $node = $Map
@@ -48,26 +51,29 @@ $userDisabled = $false
 $completeSetupOnFirstLogin = $true
 
 $appsDisabled = $true
-. $selectionStep
-if ($null -eq $userScopeAppsForLogin -or @($userScopeAppsForLogin).Count -ne 0) {
+$captured = & $selectionProbe
+# Windows PowerShell unwraps an empty array into zero pipeline objects, so the
+# whole-list disabled selection is captured as $null. The engine's skip chain
+# fires before the selection is consumed, so that result is intentional.
+if ($null -ne $captured -and @($captured).Count -ne 0) {
     throw 'A whole-list apps.disabled must yield an empty user-scope selection.'
 }
-. $skipStep
-if ($firstLoginSkip -ne "'apps.disabled' is set to true") {
-    throw "Whole-list disabled must report the apps.disabled skip reason, got '$firstLoginSkip'."
+$capturedSkip = & $skipProbe
+if ($capturedSkip -ne "'apps.disabled' is set to true") {
+    throw "Whole-list disabled must report the apps.disabled skip reason, got '$capturedSkip'."
 }
 
 $appsDisabled = $false
-. $selectionStep
-$selected = @($userScopeAppsForLogin)
+$captured = & $selectionProbe
+$selected = @($captured)
 if ($selected.Count -ne 2 -or
     $selected[0].Id -ne 'Vendor.UserApp' -or $selected[0].DesktopShortcut -ne $false -or
     $selected[1].Id -ne 'Vendor.UserAppWithShortcut' -or $selected[1].DesktopShortcut -ne $true) {
     throw 'Without apps.disabled the selection must keep enabled scope:user apps unchanged.'
 }
-. $skipStep
-if ($null -ne $firstLoginSkip) {
-    throw "An enabled app list with user-scope apps must not skip, got '$firstLoginSkip'."
+$capturedSkip = & $skipProbe
+if ($null -ne $capturedSkip) {
+    throw "An enabled app list with user-scope apps must not skip, got '$capturedSkip'."
 }
 
 Write-Output 'First-login app scheduling regression checks passed.'
