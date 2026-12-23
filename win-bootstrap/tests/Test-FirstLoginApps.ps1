@@ -29,7 +29,6 @@ if ($selectionStatement.Extent.Text -notlike '$userScopeAppsForLogin = if ($apps
 # and invoking the scriptblock, rather than dot-sourcing and reading the
 # variable back (an empty pipeline assigns $null in Windows PowerShell).
 $selectionProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + '$userScopeAppsForLogin')
-$skipProbe = [scriptblock]::Create($skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
 
 function Get-ConfigValue ($Map, $Path, $Default) {
     $node = $Map
@@ -58,6 +57,10 @@ $captured = & $selectionProbe
 if ($null -ne $captured -and @($captured).Count -ne 0) {
     throw 'A whole-list apps.disabled must yield an empty user-scope selection.'
 }
+# Run the selection and skip statements in one child scope, mirroring the
+# engine's loop-iteration order; the skip chain reads $userScopeAppsForLogin
+# from the selection that just ran.
+$skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
 $capturedSkip = & $skipProbe
 if ($capturedSkip -ne "'apps.disabled' is set to true") {
     throw "Whole-list disabled must report the apps.disabled skip reason, got '$capturedSkip'."
@@ -71,6 +74,7 @@ if ($selected.Count -ne 2 -or
     $selected[1].Id -ne 'Vendor.UserAppWithShortcut' -or $selected[1].DesktopShortcut -ne $true) {
     throw 'Without apps.disabled the selection must keep enabled scope:user apps unchanged.'
 }
+$skipProbe = [scriptblock]::Create($selectionStatement.Extent.Text + "`n" + $skipStatement.Extent.Text + "`n" + '$firstLoginSkip')
 $capturedSkip = & $skipProbe
 if ($null -ne $capturedSkip) {
     throw "An enabled app list with user-scope apps must not skip, got '$capturedSkip'."
