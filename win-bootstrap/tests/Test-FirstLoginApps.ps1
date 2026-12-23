@@ -256,6 +256,7 @@ $script:ExpectedMarkerPath = $firstLoginMarkerPath
 $script:CleanupCalls = [System.Collections.Generic.List[object]]::new()
 $script:TaskExists = $false
 $script:MarkerExists = $false
+$script:UnregisterFails = $false
 
 function Get-ScheduledTask {
     [CmdletBinding()]
@@ -278,6 +279,14 @@ function Unregister-ScheduledTask {
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$TaskName)
     $script:CleanupCalls.Add([pscustomobject]@{ Command = 'Unregister-ScheduledTask'; TaskName = $TaskName })
+    if ($script:UnregisterFails) {
+        # Simulate a cmdlet non-terminating error. The action's
+        # -ErrorAction Stop escalates this Write-Error at the call site.
+        # A literal `throw` here would be terminating regardless of the
+        # caller's -ErrorAction and would not distinguish Stop from the old
+        # SilentlyContinue behavior.
+        Write-Error 'Simulated Unregister-ScheduledTask failure.'
+    }
 }
 
 function Remove-Item {
@@ -296,7 +305,7 @@ $cleanupReason = & $cleanupSkipProbe
 if ($null -ne $cleanupReason) {
     throw "An incomplete stale first-login task must not be skipped, got '$cleanupReason'."
 }
-& $cleanupActionProbe
+$cleanupMessages = @(& $cleanupActionProbe *>&1 | ForEach-Object { $_.ToString() })
 $unregisterCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Unregister-ScheduledTask' })
 $removeCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Remove-Item' })
 if ($unregisterCalls.Count -ne 1 -or $unregisterCalls[0].TaskName -ne $expectedTaskName) {
@@ -304,6 +313,10 @@ if ($unregisterCalls.Count -ne 1 -or $unregisterCalls[0].TaskName -ne $expectedT
 }
 if ($removeCalls.Count -ne 1 -or $removeCalls[0].Path -ne $expectedScriptPath) {
     throw 'The cleanup action must remove the generated first-login script with the expected path.'
+}
+$expectedCleanupMessage = "Removed stale first-login task '$expectedTaskName' and script '$expectedScriptPath'."
+if ($cleanupMessages -notcontains $expectedCleanupMessage) {
+    throw 'The cleanup action must report the successful stale task and script removal.'
 }
 
 # (b) marker present: the completed task is a harmless no-op, so the step
@@ -345,6 +358,38 @@ if (-not $cleanupReason) {
 & $cleanupActionProbe
 if ($script:CleanupCalls.Count -ne 0) {
     throw 'The cleanup action must not mutate when apps.disabled is not set.'
+}
+
+# (e) unregister failure: the action must surface the error and stop before
+# removing the generated script.
+$appsDisabled = $true
+$script:TaskExists = $true
+$script:MarkerExists = $false
+$script:CleanupCalls.Clear()
+$script:UnregisterFails = $true
+$cleanupFailure = $null
+try {
+    & $cleanupActionProbe
+}
+catch {
+    $cleanupFailure = $_
+}
+finally {
+    $script:UnregisterFails = $false
+}
+if ($null -eq $cleanupFailure) {
+    throw 'A failed stale-task unregister must surface from the cleanup action.'
+}
+if ($cleanupFailure.Exception.Message -notlike '*Simulated Unregister-ScheduledTask failure*') {
+    throw "The cleanup action surfaced an unexpected error: $cleanupFailure"
+}
+$unregisterCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Unregister-ScheduledTask' })
+$removeCalls = @($script:CleanupCalls | Where-Object { $_.Command -eq 'Remove-Item' })
+if ($unregisterCalls.Count -ne 1 -or $unregisterCalls[0].TaskName -ne $expectedTaskName) {
+    throw 'The failing cleanup probe must attempt the expected stale-task unregister once.'
+}
+if ($removeCalls.Count -ne 0) {
+    throw 'A failed unregister must leave the generated first-login script in place.'
 }
 
 # The verify block is read-only and reports the stale task's existence/state.
