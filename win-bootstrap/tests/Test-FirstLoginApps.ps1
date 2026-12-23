@@ -231,42 +231,109 @@ $cleanupActionAst = Get-StepArgument $cleanupStep 'Action'
 if (-not $cleanupSkipAst -or -not $cleanupVerifyAst -or -not $cleanupActionAst) {
     throw 'The stale first-login cleanup step must define SkipReason, Verify, and Action blocks.'
 }
-# Allowlist purity pin: Invoke-Step evaluates the skip expression even under
-# -Verify, before its VerifyMode guard, so the skip may only invoke read-only
-# commands. Control flow, string returns, and variable references are fine;
-# every CommandAst must be one of these. Dynamic invocation is reported as a
-# synthetic name so it cannot slip past the allowlist.
-$cleanupSkipCommands = @($cleanupSkipAst.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.CommandAst]
-}, $true) | ForEach-Object {
-    $commandName = $_.GetCommandName()
-    if ([string]::IsNullOrEmpty($commandName)) { '<dynamic command>' } else { $commandName }
-} | Sort-Object -Unique)
-$allowedCleanupSkipCommands = @('Get-ScheduledTask', 'Test-Path')
-$unexpectedCleanupSkipCommands = @($cleanupSkipCommands | Where-Object { $allowedCleanupSkipCommands -notcontains $_ })
-if ($unexpectedCleanupSkipCommands.Count -ne 0) {
-    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; allowed commands are $($allowedCleanupSkipCommands -join ', '), but found: $($unexpectedCleanupSkipCommands -join ', ')."
+# The pin lives in a function so the regression probes below can exercise the
+# pin itself, not only the engine's current skip expression.
+function Assert-CleanupSkipPurity($SkipAst) {
+    # Allowlist purity pin: Invoke-Step evaluates the skip expression even under
+    # -Verify, before its VerifyMode guard, so the skip may only invoke read-only
+    # commands. Control flow, string returns, and variable references are fine;
+    # every CommandAst must be one of these. Dynamic invocation is reported as a
+    # synthetic name so it cannot slip past the allowlist. The read-only contract
+    # also excludes assignments and increment/decrement operators, which mutate
+    # state without appearing as commands.
+    $cleanupSkipCommands = @($SkipAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.CommandAst]
+    }, $true) | ForEach-Object {
+        $commandName = $_.GetCommandName()
+        if ([string]::IsNullOrEmpty($commandName)) { '<dynamic command>' } else { $commandName }
+    } | Sort-Object -Unique)
+    $allowedCleanupSkipCommands = @('Get-ScheduledTask', 'Test-Path')
+    $unexpectedCleanupSkipCommands = @($cleanupSkipCommands | Where-Object { $allowedCleanupSkipCommands -notcontains $_ })
+    if ($unexpectedCleanupSkipCommands.Count -ne 0) {
+        throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; allowed commands are $($allowedCleanupSkipCommands -join ', '), but found: $($unexpectedCleanupSkipCommands -join ', ')."
+    }
+    # CommandAst allowlisting cannot see .NET method invocations: [IO.File]::Delete()
+    # and $task.Unregister() are InvokeMemberExpressionAst nodes, not commands, so
+    # they would bypass the allowlist above. Reject them outright.
+    $cleanupSkipMemberCalls = @($SkipAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    if ($cleanupSkipMemberCalls.Count -ne 0) {
+        throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; .NET method invocations are not allowed, but found: $($cleanupSkipMemberCalls -join ', ')."
+    }
+    # Redirections are a third bypass: `1 > file` is a FileRedirectionAst rather
+    # than a CommandAst or InvokeMemberExpressionAst. The read-only contract covers
+    # redirections too, so reject any such node.
+    $cleanupSkipRedirections = @($SkipAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.FileRedirectionAst]
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    if ($cleanupSkipRedirections.Count -ne 0) {
+        throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; file redirections are not allowed, but found: $($cleanupSkipRedirections -join ', ')."
+    }
+    # Assignments are a fourth bypass: `$env:X = '1'` and `$global:X = 1` are
+    # AssignmentStatementAst nodes, not commands, so the allowlist cannot see
+    # them. The read-only contract excludes assignments too, so reject any such
+    # node.
+    $cleanupSkipAssignments = @($SkipAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.AssignmentStatementAst]
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    if ($cleanupSkipAssignments.Count -ne 0) {
+        throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; assignments are not allowed, but found: $($cleanupSkipAssignments -join ', ')."
+    }
+    # Increment/decrement is a fifth bypass: `$script:X++` is a
+    # UnaryExpressionAst, not an AssignmentStatementAst, so the assignment check
+    # cannot see it. Reject only the four mutating token kinds; other unary
+    # operators such as -not are read-only and must keep passing.
+    $cleanupSkipMutations = @($SkipAst.FindAll({
+        param($node)
+        $node -is [System.Management.Automation.Language.UnaryExpressionAst] -and
+        $node.TokenKind -in @(
+            [System.Management.Automation.Language.TokenKind]::PrefixPlusPlus,
+            [System.Management.Automation.Language.TokenKind]::PostfixPlusPlus,
+            [System.Management.Automation.Language.TokenKind]::PrefixMinusMinus,
+            [System.Management.Automation.Language.TokenKind]::PostfixMinusMinus
+        )
+    }, $true) | ForEach-Object { $_.Extent.Text })
+    if ($cleanupSkipMutations.Count -ne 0) {
+        throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; increment/decrement operators are not allowed, but found: $($cleanupSkipMutations -join ', ')."
+    }
 }
-# CommandAst allowlisting cannot see .NET method invocations: [IO.File]::Delete()
-# and $task.Unregister() are InvokeMemberExpressionAst nodes, not commands, so
-# they would bypass the allowlist above. Reject them outright.
-$cleanupSkipMemberCalls = @($cleanupSkipAst.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]
-}, $true) | ForEach-Object { $_.Extent.Text })
-if ($cleanupSkipMemberCalls.Count -ne 0) {
-    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; .NET method invocations are not allowed, but found: $($cleanupSkipMemberCalls -join ', ')."
+
+# Regression cases for the pin itself, not the engine: the real skip uses -not
+# and must pass, while synthetic skips with a scoped assignment or an increment
+# must fail even though neither contains a CommandAst.
+function ConvertTo-ScriptBlockAst($Text) {
+    $parseTokens = $null
+    $parseErrors = $null
+    $parsed = [System.Management.Automation.Language.Parser]::ParseInput($Text, [ref]$parseTokens, [ref]$parseErrors)
+    if ($parseErrors) { throw ($parseErrors -join "`n") }
+    $parsed
 }
-# Redirections are a third bypass: `1 > file` is a FileRedirectionAst rather
-# than a CommandAst or InvokeMemberExpressionAst. The read-only contract covers
-# redirections too, so reject any such node.
-$cleanupSkipRedirections = @($cleanupSkipAst.FindAll({
-    param($node)
-    $node -is [System.Management.Automation.Language.FileRedirectionAst]
-}, $true) | ForEach-Object { $_.Extent.Text })
-if ($cleanupSkipRedirections.Count -ne 0) {
-    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; file redirections are not allowed, but found: $($cleanupSkipRedirections -join ', ')."
+function Get-CleanupSkipPurityError($SkipAst) {
+    try {
+        Assert-CleanupSkipPurity $SkipAst
+    } catch {
+        return $_.Exception.Message
+    }
+    return $null
+}
+$cleanupSkipPurityError = Get-CleanupSkipPurityError $cleanupSkipAst
+if ($null -ne $cleanupSkipPurityError) {
+    throw "The real cleanup skip expression must satisfy the read-only pin: $cleanupSkipPurityError"
+}
+$assignmentSkipAst = ConvertTo-ScriptBlockAst '{ $env:WIN_BOOTSTRAP_PURITY_PROBE = "1"; return $null }'
+$assignmentSkipError = Get-CleanupSkipPurityError $assignmentSkipAst
+if ($assignmentSkipError -notlike '*assignments are not allowed*') {
+    throw 'The cleanup skip purity pin must reject a scoped assignment.'
+}
+$incrementSkipAst = ConvertTo-ScriptBlockAst '{ $script:WIN_BOOTSTRAP_PURITY_PROBE++; return $null }'
+$incrementSkipError = Get-CleanupSkipPurityError $incrementSkipAst
+if ($incrementSkipError -notlike '*increment/decrement operators are not allowed*') {
+    throw 'The cleanup skip purity pin must reject an increment expression.'
 }
 if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
