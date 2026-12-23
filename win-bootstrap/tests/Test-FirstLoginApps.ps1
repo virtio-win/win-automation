@@ -212,9 +212,22 @@ if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
     throw 'The cleanup action must unregister the stale task and remove its generated script.'
 }
-$cleanupSkipProbe = [scriptblock]::Create($cleanupSkipAst.Body.Extent.Text)
-$cleanupVerifyProbe = [scriptblock]::Create($cleanupVerifyAst.Body.Extent.Text)
-$cleanupActionProbe = [scriptblock]::Create($cleanupActionAst.Body.Extent.Text)
+function ConvertTo-StepProbeText($ScriptBlockAst) {
+    # A script block literal's extent is exactly '{ body }'. Strip the
+    # delimiters so [scriptblock]::Create executes the body statements
+    # instead of evaluating a nested script block literal. (.Body is not
+    # used: under Set-StrictMode -Version Latest, Windows PowerShell 5.1
+    # cannot read that property through the adapted AST object.)
+    $text = $ScriptBlockAst.Extent.Text.Trim()
+    if ($text.StartsWith('{') -and $text.EndsWith('}')) {
+        $text = $text.Substring(1, $text.Length - 2)
+    }
+    return $text
+}
+
+$cleanupSkipProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupSkipAst))
+$cleanupVerifyProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupVerifyAst))
+$cleanupActionProbe = [scriptblock]::Create((ConvertTo-StepProbeText $cleanupActionAst))
 
 # Reuse the engine's own path/name composition so the probes verify the real
 # task name, script path, and marker path rather than a test-local guess.
