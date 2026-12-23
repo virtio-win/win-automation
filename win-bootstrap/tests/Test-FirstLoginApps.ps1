@@ -287,14 +287,16 @@ function Assert-CleanupSkipPurity($SkipAst) {
     # Increment/decrement is a fifth bypass: `$script:X++` is a
     # UnaryExpressionAst, not an AssignmentStatementAst, so the assignment check
     # cannot see it. Reject only the four mutating token kinds; other unary
-    # operators such as -not are read-only and must keep passing.
+    # operators such as -not are read-only and must keep passing. PowerShell 5.1
+    # has no dedicated prefix token kinds: the generic PlusPlus and MinusMinus
+    # kinds cover the prefix forms too.
     $cleanupSkipMutations = @($SkipAst.FindAll({
         param($node)
         $node -is [System.Management.Automation.Language.UnaryExpressionAst] -and
         $node.TokenKind -in @(
-            [System.Management.Automation.Language.TokenKind]::PrefixPlusPlus,
+            [System.Management.Automation.Language.TokenKind]::PlusPlus,
             [System.Management.Automation.Language.TokenKind]::PostfixPlusPlus,
-            [System.Management.Automation.Language.TokenKind]::PrefixMinusMinus,
+            [System.Management.Automation.Language.TokenKind]::MinusMinus,
             [System.Management.Automation.Language.TokenKind]::PostfixMinusMinus
         )
     }, $true) | ForEach-Object { $_.Extent.Text })
@@ -334,6 +336,11 @@ $incrementSkipAst = ConvertTo-ScriptBlockAst '{ $script:WIN_BOOTSTRAP_PURITY_PRO
 $incrementSkipError = Get-CleanupSkipPurityError $incrementSkipAst
 if ($incrementSkipError -notlike '*increment/decrement operators are not allowed*') {
     throw 'The cleanup skip purity pin must reject an increment expression.'
+}
+$prefixIncrementSkipAst = ConvertTo-ScriptBlockAst '{ ++$script:WIN_BOOTSTRAP_PURITY_PROBE; return $null }'
+$prefixIncrementSkipError = Get-CleanupSkipPurityError $prefixIncrementSkipAst
+if ($prefixIncrementSkipError -notlike '*increment/decrement operators are not allowed*') {
+    throw 'The cleanup skip purity pin must reject a prefix increment expression.'
 }
 if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
