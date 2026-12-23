@@ -6755,8 +6755,8 @@ else {
             if (-not $appsDisabled) { return }
             if (-not (Get-ScheduledTask -TaskName $firstLoginTaskName -ErrorAction SilentlyContinue)) { return }
             if (Test-Path $firstLoginMarkerPath) { return }
-            Unregister-ScheduledTask -TaskName $firstLoginTaskName -Confirm:$false -ErrorAction SilentlyContinue
-            Remove-Item -Path $firstLoginScriptPath -Force -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName $firstLoginTaskName -Confirm:$false -ErrorAction Stop
+            Remove-Item -Path $firstLoginScriptPath -Force -ErrorAction Stop
             Write-Host "Removed stale first-login task '$firstLoginTaskName' and script '$firstLoginScriptPath'."
         }
     }
