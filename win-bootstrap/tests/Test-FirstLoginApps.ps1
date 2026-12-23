@@ -258,6 +258,16 @@ $cleanupSkipMemberCalls = @($cleanupSkipAst.FindAll({
 if ($cleanupSkipMemberCalls.Count -ne 0) {
     throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; .NET method invocations are not allowed, but found: $($cleanupSkipMemberCalls -join ', ')."
 }
+# Redirections are a third bypass: `1 > file` is a FileRedirectionAst rather
+# than a CommandAst or InvokeMemberExpressionAst. The read-only contract covers
+# redirections too, so reject any such node.
+$cleanupSkipRedirections = @($cleanupSkipAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.FileRedirectionAst]
+}, $true) | ForEach-Object { $_.Extent.Text })
+if ($cleanupSkipRedirections.Count -ne 0) {
+    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; file redirections are not allowed, but found: $($cleanupSkipRedirections -join ', ')."
+}
 if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
     throw 'The cleanup action must unregister the stale task and remove its generated script.'
@@ -310,6 +320,64 @@ if (-not $schedulingVerifyAst) {
 }
 if (@(Get-CommandAstNamed $schedulingVerifyAst 'Get-FirstLoginArtifact').Count -ne 1) {
     throw 'The first-login scheduling verify block must obtain its task name from Get-FirstLoginArtifact.'
+}
+# Execute the Verify body against controlled helper/task/marker values. The
+# helper's TaskName deliberately differs from BaseDirectory and MarkerPath, so
+# a future switch to either property is caught by the captured task argument.
+$schedulingVerifyProbe = [scriptblock]::Create(@'
+function Get-FirstLoginArtifact {
+    param([string]$UserName)
+    $script:SchedulingVerifyHelperCalls++
+    [pscustomobject]@{
+        TaskName      = 'probe-task-name'
+        BaseDirectory = 'C:\probe-base-directory'
+        MarkerPath    = 'C:\probe-marker-path'
+    }
+}
+function Get-ScheduledTask {
+    [CmdletBinding()]
+    param([string]$TaskName)
+    $script:SchedulingVerifyTaskName = $TaskName
+    if ($script:SchedulingVerifyTaskExists) {
+        [pscustomobject]@{ TaskName = $TaskName }
+    }
+}
+function Test-Path {
+    [CmdletBinding()]
+    param([string]$LiteralPath)
+    $script:SchedulingVerifyMarkerPath = $LiteralPath
+    $script:SchedulingVerifyMarkerExists
+}
+$userName = 'alice'
+'@ + "`n" + (ConvertTo-StepProbeText $schedulingVerifyAst))
+$script:SchedulingVerifyHelperCalls = 0
+$script:SchedulingVerifyTaskName = $null
+$script:SchedulingVerifyMarkerPath = $null
+$script:SchedulingVerifyTaskExists = $false
+$script:SchedulingVerifyMarkerExists = $false
+$schedulingVerifyResult = & $schedulingVerifyProbe
+if ($script:SchedulingVerifyHelperCalls -ne 1) {
+    throw 'The first-login scheduling verify block must call Get-FirstLoginArtifact exactly once.'
+}
+if ($script:SchedulingVerifyTaskName -ne 'probe-task-name') {
+    throw "The scheduling verify must pass the helper's TaskName to Get-ScheduledTask, not BaseDirectory or MarkerPath; got '$($script:SchedulingVerifyTaskName)'."
+}
+if ($script:SchedulingVerifyMarkerPath -ne 'C:\probe-marker-path') {
+    throw "The scheduling verify must test the helper's MarkerPath for completion; got '$($script:SchedulingVerifyMarkerPath)'."
+}
+if ($schedulingVerifyResult.Ok -or $schedulingVerifyResult.Detail -ne "task 'probe-task-name' does not exist yet") {
+    throw 'The scheduling verify must report the not-yet-applied state when neither task nor completion marker exists.'
+}
+$script:SchedulingVerifyMarkerExists = $true
+$schedulingCompletedResult = & $schedulingVerifyProbe
+if (-not $schedulingCompletedResult.Ok -or $schedulingCompletedResult.Detail -ne "first-login setup for 'alice' already completed") {
+    throw 'The scheduling verify must treat the completion marker as a successfully completed first-login setup.'
+}
+$script:SchedulingVerifyMarkerExists = $false
+$script:SchedulingVerifyTaskExists = $true
+$schedulingTaskResult = & $schedulingVerifyProbe
+if (-not $schedulingTaskResult.Ok -or $schedulingTaskResult.Detail -ne "task 'probe-task-name' is already scheduled") {
+    throw 'The scheduling verify must preserve the task-scheduled result when the completion marker is absent.'
 }
 
 $registerFunctionAst = Get-FunctionDefinitionAst 'Register-FirstLoginTask'

@@ -6729,9 +6729,16 @@ else {
         } else { $null }
 
         Invoke-Step -Name "Schedule first-login setup for local user '$userName'" -SkipReason $firstLoginSkip -Tag 'first_login' -Verify {
-            $taskName = (Get-FirstLoginArtifact -UserName $userName).TaskName
+            $artifact = Get-FirstLoginArtifact -UserName $userName
+            $taskName = $artifact.TaskName
+            $completed = Test-Path -LiteralPath $artifact.MarkerPath
             $exists = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
-            [pscustomobject]@{ Ok = $exists; Detail = if ($exists) { "task '$taskName' is already scheduled" } else { "task '$taskName' does not exist yet" } }
+            [pscustomobject]@{
+                Ok = ($exists -or $completed)
+                Detail = if ($completed) { "first-login setup for '$userName' already completed" }
+                         elseif ($exists) { "task '$taskName' is already scheduled" }
+                         else { "task '$taskName' does not exist yet" }
+            }
         } -Action {
             Register-FirstLoginTask -UserName $userName -Apps $userScopeAppsForLogin
         }
