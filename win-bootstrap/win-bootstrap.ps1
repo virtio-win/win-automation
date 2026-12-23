@@ -6729,7 +6729,7 @@ else {
         } else { $null }
 
         Invoke-Step -Name "Schedule first-login setup for local user '$userName'" -SkipReason $firstLoginSkip -Tag 'first_login' -Verify {
-            $taskName = "win-bootstrap-first-login-$userName"
+            $taskName = (Get-FirstLoginArtifact -UserName $userName).TaskName
             $exists = [bool](Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue)
             [pscustomobject]@{ Ok = $exists; Detail = if ($exists) { "task '$taskName' is already scheduled" } else { "task '$taskName' does not exist yet" } }
         } -Action {

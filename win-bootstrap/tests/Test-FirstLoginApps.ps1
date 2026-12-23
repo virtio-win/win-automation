@@ -248,6 +248,16 @@ $unexpectedCleanupSkipCommands = @($cleanupSkipCommands | Where-Object { $allowe
 if ($unexpectedCleanupSkipCommands.Count -ne 0) {
     throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; allowed commands are $($allowedCleanupSkipCommands -join ', '), but found: $($unexpectedCleanupSkipCommands -join ', ')."
 }
+# CommandAst allowlisting cannot see .NET method invocations: [IO.File]::Delete()
+# and $task.Unregister() are InvokeMemberExpressionAst nodes, not commands, so
+# they would bypass the allowlist above. Reject them outright.
+$cleanupSkipMemberCalls = @($cleanupSkipAst.FindAll({
+    param($node)
+    $node -is [System.Management.Automation.Language.InvokeMemberExpressionAst]
+}, $true) | ForEach-Object { $_.Extent.Text })
+if ($cleanupSkipMemberCalls.Count -ne 0) {
+    throw "The cleanup skip expression must stay read-only because Invoke-Step evaluates it even during -Verify; .NET method invocations are not allowed, but found: $($cleanupSkipMemberCalls -join ', ')."
+}
 if ($cleanupActionAst.Extent.Text -notmatch 'Unregister-ScheduledTask' -or
     $cleanupActionAst.Extent.Text -notmatch 'Remove-Item') {
     throw 'The cleanup action must unregister the stale task and remove its generated script.'
@@ -288,6 +298,18 @@ if ($artifactProbe.TaskName -ne $expectedTaskName -or
     $artifactProbe.LogPath -ne $expectedLogPath -or
     $artifactProbe.MarkerPath -ne $expectedMarkerPath) {
     throw 'Get-FirstLoginArtifact must preserve the first-login task/script/log/marker composition.'
+}
+
+# The scheduling step's Verify block must use the same helper. An inline
+# task-name composition there would keep reporting NOT APPLIED after a helper
+# rename even though registration and cleanup moved to the shared source.
+$schedulingStep = Get-InvokeStepCommand "Schedule first-login setup for local user '"
+$schedulingVerifyAst = Get-StepArgument $schedulingStep 'Verify'
+if (-not $schedulingVerifyAst) {
+    throw 'The first-login scheduling step must define a Verify block.'
+}
+if (@(Get-CommandAstNamed $schedulingVerifyAst 'Get-FirstLoginArtifact').Count -ne 1) {
+    throw 'The first-login scheduling verify block must obtain its task name from Get-FirstLoginArtifact.'
 }
 
 $registerFunctionAst = Get-FunctionDefinitionAst 'Register-FirstLoginTask'
