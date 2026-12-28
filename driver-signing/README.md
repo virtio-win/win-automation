@@ -480,8 +480,10 @@ architecture-neutral, and an unknown architecture decoration makes the result
 `incomplete` rather than silently omitting a file. For `SourceDisksNames` and
 `SourceDisksFiles`, only the plain section, `.NT`, or a recognized architecture
 are accepted; any other suffix is an unknown decoration, not a generic
-section. A catalog with only absent-member observations is `invalid`; if an
-unknown member observation remains, the catalog is `incomplete` instead.
+section. A catalog with a `bad_digest` observation is `invalid`; otherwise,
+if any member observation is unknown, the catalog is `incomplete` even when
+another member is absent; with only absent-member observations it is
+`invalid`.
 
 One pinned WinVerifyTrust (WVT) helper supplies the primary evidence:
 
