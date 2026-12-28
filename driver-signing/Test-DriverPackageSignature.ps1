@@ -531,8 +531,19 @@ function Get-DriverPackageInfSectionArchitectureState {
     }
     $architecture = ''
     $unknown = $false
-    foreach ($segment in ($SectionName -split '\.')) {
-        $candidate = $segment.ToLowerInvariant()
+    $segments = $SectionName -split '\.'
+    # The base section name is never an architecture source. Only decoration
+    # segments after it participate in architecture resolution.
+    $index = 1
+    while ($index -lt $segments.Count) {
+        $candidate = $segments[$index].ToLowerInvariant()
+        $index = $index + 1
+        if ($candidate -eq 'nt') {
+            # NT alone is the architecture-neutral INF decoration.
+            $architecture = ''
+            $unknown = $false
+            continue
+        }
         $mapped = $null
         $architectureLike = $false
         switch ($candidate) {
@@ -546,8 +557,20 @@ function Get-DriverPackageInfSectionArchitectureState {
             'ntarm' { $mapped = 'arm'; $architectureLike = $true }
             'ia64' { $mapped = 'ia64'; $architectureLike = $true }
             'ntia64' { $mapped = 'ia64'; $architectureLike = $true }
-            default {
-                if ($candidate -match '^nt[a-z0-9]+$') {
+        }
+        if (-not $architectureLike) {
+            if ($candidate -match '^nt[a-z0-9]+$') {
+                $architectureLike = $true
+            } else {
+                $otherArchitectures = @(
+                    'alpha', 'alpha64', 'mips', 'mips64', 'ppc', 'ppc64',
+                    'ppc64le', 'riscv', 'riscv64', 'sparc', 'sparc64',
+                    'loongarch64', 's390x', 'm68k', 'sh4', 'itanium',
+                    'parisc', 'hppa', 'm32r', 'blackfin', 'nios2',
+                    'microblaze', 'xtensa', 'arc', 'csky', 'hexagon',
+                    'openrisc', 'wasm32', 'wasm64'
+                )
+                if ($otherArchitectures -contains $candidate) {
                     $architectureLike = $true
                 }
             }
@@ -569,6 +592,48 @@ function Get-DriverPackageInfSectionArchitecture {
     param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
 
     return (Get-DriverPackageInfSectionArchitectureState -SectionName $SectionName).Architecture
+}
+
+function Test-DriverPackageLegacyOsToken {
+    param([Parameter(Mandatory = $true)] [string] $Token)
+
+    return ($Token -match '(?i)^(?:[678](?:_|$)|XP(?:_|$)|2000(?:_|$)|2003(?:_|$)|Vista(?:_|$)|Server2000|Server2003|Server2008|Server2012|Server8(?:_|$)|Server6_3(?:_|$)|NETServer|Longhorn)')
+}
+
+function ConvertTo-DriverPackageOsTokenList {
+    param([string[]] $TargetOS)
+
+    if ($null -eq $TargetOS -or $TargetOS.Count -eq 0) {
+        throw 'TargetOS is required and must contain at least one Inf2Cat OS token.'
+    }
+    $tokens = @()
+    $seen = @{}
+    foreach ($element in $TargetOS) {
+        if ($null -eq $element) {
+            throw 'TargetOS contains an empty value.'
+        }
+        foreach ($part in ($element -split ',')) {
+            $token = $part.Trim()
+            if ($token.Length -eq 0) {
+                throw 'TargetOS contains an empty token.'
+            }
+            if ($token -notmatch '^[A-Za-z0-9_]+$') {
+                throw "TargetOS token '$token' is invalid. Only letters, digits, and underscore are allowed."
+            }
+            if (Test-DriverPackageLegacyOsToken -Token $token) {
+                throw "TargetOS token '$token' is a pre-Windows-10 Inf2Cat target. Only Windows 10 and later SHA-256/catalog targets are supported."
+            }
+            if ($seen.ContainsKey($token)) {
+                throw "TargetOS token '$token' is duplicated."
+            }
+            $seen.Add($token, $true)
+            $tokens += $token
+        }
+    }
+    if ($tokens.Count -eq 0) {
+        throw 'TargetOS is required and must contain at least one Inf2Cat OS token.'
+    }
+    return $tokens
 }
 
 function Get-DriverPackageRequiredArchitectures {
@@ -622,7 +687,7 @@ function Test-DriverPackageInfSectionIncluded {
     $architectureUnknown = [bool]$state.Unknown
     if ($IsSourceDisksSection) {
         $decorated = $SectionName -match '(?i)^SourceDisks(?:Names|Files)\.'
-        if ($decorated -and ($architecture -eq '' -or $architectureUnknown)) {
+        if ($decorated -and $architectureUnknown) {
             if ($ReportUnknownArchitecture) {
                 return [pscustomobject]@{ Include = $false; Unknown = $true }
             }
@@ -1735,6 +1800,11 @@ function Invoke-DriverPackageVerification {
         $expectedThumbprint = $ExpectedCertificateThumbprint.ToUpperInvariant()
     }
 
+    $normalizedTargetOS = $null
+    if ($null -ne $TargetOS -and $TargetOS.Count -gt 0) {
+        $normalizedTargetOS = ConvertTo-DriverPackageOsTokenList -TargetOS $TargetOS
+    }
+
     # Step 1: resolve the package, selected INFs, declared catalogs and actual
     # catalog set. All of this is read-only.
     $packageProbe = $PackageDirectory
@@ -1768,8 +1838,8 @@ function Invoke-DriverPackageVerification {
     $declaredCatalogFullPaths = @{}
     $allowedCatalogsByFile = @{}
     $infPlans = @()
-    $requiredArchitectures = Get-DriverPackageRequiredArchitectures -TargetOS $TargetOS
-    if ($null -ne $TargetOS -and $TargetOS.Count -gt 0 -and $null -eq $requiredArchitectures) {
+    $requiredArchitectures = Get-DriverPackageRequiredArchitectures -TargetOS $normalizedTargetOS
+    if ($null -ne $normalizedTargetOS -and $normalizedTargetOS.Count -gt 0 -and $null -eq $requiredArchitectures) {
         $incompleteReasons += 'TargetOS architecture could not be determined; architecture-specific INF sections may be incomplete.'
         $cryptographicComplete = $false
     }

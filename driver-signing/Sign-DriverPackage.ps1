@@ -155,7 +155,7 @@ function Test-DriverPackagePathWithin {
 function Test-DriverPackagePathHasReparsePoint {
     param([Parameter(Mandatory = $true)] [string] $Path)
 
-    $current = [System.IO.Path]::GetFullPath($Path)
+    $current = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
     while ($true) {
         $item = Get-Item -LiteralPath $current -Force -ErrorAction Stop
         if (($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
@@ -724,8 +724,19 @@ function Get-DriverPackageInfSectionArchitectureState {
     }
     $architecture = ''
     $unknown = $false
-    foreach ($segment in ($SectionName -split '\.')) {
-        $candidate = $segment.ToLowerInvariant()
+    $segments = $SectionName -split '\.'
+    # The base section name is never an architecture source. Only decoration
+    # segments after it participate in architecture resolution.
+    $index = 1
+    while ($index -lt $segments.Count) {
+        $candidate = $segments[$index].ToLowerInvariant()
+        $index = $index + 1
+        if ($candidate -eq 'nt') {
+            # NT alone is the architecture-neutral INF decoration.
+            $architecture = ''
+            $unknown = $false
+            continue
+        }
         $mapped = $null
         $architectureLike = $false
         switch ($candidate) {
@@ -739,8 +750,20 @@ function Get-DriverPackageInfSectionArchitectureState {
             'ntarm' { $mapped = 'arm'; $architectureLike = $true }
             'ia64' { $mapped = 'ia64'; $architectureLike = $true }
             'ntia64' { $mapped = 'ia64'; $architectureLike = $true }
-            default {
-                if ($candidate -match '^nt[a-z0-9]+$') {
+        }
+        if (-not $architectureLike) {
+            if ($candidate -match '^nt[a-z0-9]+$') {
+                $architectureLike = $true
+            } else {
+                $otherArchitectures = @(
+                    'alpha', 'alpha64', 'mips', 'mips64', 'ppc', 'ppc64',
+                    'ppc64le', 'riscv', 'riscv64', 'sparc', 'sparc64',
+                    'loongarch64', 's390x', 'm68k', 'sh4', 'itanium',
+                    'parisc', 'hppa', 'm32r', 'blackfin', 'nios2',
+                    'microblaze', 'xtensa', 'arc', 'csky', 'hexagon',
+                    'openrisc', 'wasm32', 'wasm64'
+                )
+                if ($otherArchitectures -contains $candidate) {
                     $architectureLike = $true
                 }
             }
@@ -815,7 +838,7 @@ function Test-DriverPackageInfSectionIncluded {
     $architectureUnknown = [bool]$state.Unknown
     if ($IsSourceDisksSection) {
         $decorated = $SectionName -match '(?i)^SourceDisks(?:Names|Files)\.'
-        if ($decorated -and ($architecture -eq '' -or $architectureUnknown)) {
+        if ($decorated -and $architectureUnknown) {
             if ($ReportUnknownArchitecture) {
                 return [pscustomobject]@{ Include = $false; Unknown = $true }
             }

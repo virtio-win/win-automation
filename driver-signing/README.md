@@ -459,7 +459,7 @@ exit code; it does not copy, sign, create a manifest, or modify the package.
 |---|---|---|
 | `-PackageDirectory` | Required | Existing signed package directory; it must be a real directory, not a reparse point. |
 | `-Inf` | Optional | Relative INF selection. The default is every root `*.inf`; no root INF is an error. Explicit paths use the same safety validation as signing. |
-| `-TargetOS` | Optional | Inf2Cat OS token selection for architecture-specific INF sections. Unknown architecture suffixes are reported as `incomplete` rather than silently ignored. |
+| `-TargetOS` | Optional | Inf2Cat OS token selection for architecture-specific INF sections. Tokens use the same validation as signing: elements may be comma-separated and are trimmed; empty, duplicate and pre-Windows-10 tokens are refused. Unknown architecture suffixes are reported as `incomplete` rather than silently ignored. |
 | `-SignToolPath` | Optional | Explicit `signtool.exe`. An invalid explicit path is an operational error. If discovery finds no signtool, policy trust is `not_checked` and the result is `incomplete`, not successful. |
 | `-ExpectedCertificateThumbprint` | Optional | Exact 40-hex signer pin for every payload/catalog signer. |
 | `-Verify` | Optional switch | Interface-symmetry switch only; verification is already the default and this enables no mutation. |
@@ -474,9 +474,10 @@ The verifier is read-only. It requires every selected INF to declare a
 in the package must be referenced by a selected INF; a stale or unrelated
 catalog makes the result `invalid` (exit `1`), not an operational error. The
 required file set is the selected INF(s), every `.sys` recursively, and every
-file referenced by the selected INFs. An unresolved INF reference, including
-an unknown architecture decoration, makes the result `incomplete` rather than
-silently omitting a file.
+file referenced by the selected INFs. Architecture is read only from
+decoration segments after the base section name; `NT` alone is
+architecture-neutral, and an unknown architecture decoration makes the result
+`incomplete` rather than silently omitting a file.
 
 One pinned WinVerifyTrust (WVT) helper supplies the primary evidence:
 
