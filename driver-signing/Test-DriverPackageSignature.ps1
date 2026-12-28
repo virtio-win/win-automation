@@ -104,11 +104,51 @@ function Get-DriverPackageRelativePath {
 function Read-DriverPackageInfText {
     param([Parameter(Mandatory = $true)] [string] $Path)
 
-    $text = Get-Content -LiteralPath $Path -Raw -ErrorAction Stop
-    if ($null -eq $text) {
+    $bytes = [System.IO.File]::ReadAllBytes($Path)
+    if ($bytes.Length -eq 0) {
         return ''
     }
-    return [string]$text
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0x00 -and $bytes[1] -eq 0x00 -and
+        $bytes[2] -eq 0xFE -and $bytes[3] -eq 0xFF) {
+        return [System.Text.Encoding]::GetEncoding(12001).GetString($bytes, 4, $bytes.Length - 4)
+    }
+    if ($bytes.Length -ge 4 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE -and
+        $bytes[2] -eq 0x00 -and $bytes[3] -eq 0x00) {
+        return [System.Text.Encoding]::UTF32.GetString($bytes, 4, $bytes.Length - 4)
+    }
+    if ($bytes.Length -ge 3 -and $bytes[0] -eq 0xEF -and $bytes[1] -eq 0xBB -and
+        $bytes[2] -eq 0xBF) {
+        return [System.Text.Encoding]::UTF8.GetString($bytes, 3, $bytes.Length - 3)
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFF -and $bytes[1] -eq 0xFE) {
+        return [System.Text.Encoding]::Unicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+    if ($bytes.Length -ge 2 -and $bytes[0] -eq 0xFE -and $bytes[1] -eq 0xFF) {
+        return [System.Text.Encoding]::BigEndianUnicode.GetString($bytes, 2, $bytes.Length - 2)
+    }
+
+    # INFs without a BOM are commonly ANSI. Prefer UTF-8 when the bytes
+    # round-trip through the UTF-8 encoding, then fall back to the system
+    # ANSI code page. This avoids a non-throwing replacement decoder while
+    # keeping the verifier free of mutable/file-writing constructors.
+    $utf8 = [System.Text.Encoding]::UTF8
+    $decoded = $utf8.GetString($bytes)
+    $roundTrip = $utf8.GetBytes($decoded)
+    if ($roundTrip.Length -eq $bytes.Length) {
+        $same = $true
+        $index = 0
+        while ($index -lt $bytes.Length) {
+            if ($bytes[$index] -ne $roundTrip[$index]) {
+                $same = $false
+                break
+            }
+            $index = $index + 1
+        }
+        if ($same) {
+            return $decoded
+        }
+    }
+    return [System.Text.Encoding]::Default.GetString($bytes)
 }
 
 function Remove-DriverPackageInfComment {
@@ -130,12 +170,17 @@ function Remove-DriverPackageInfComment {
 }
 
 function ConvertFrom-DriverPackageInf {
-    param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $Text)
+    param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $Text,
+          [System.Collections.Hashtable] $SectionNames)
 
-    # Flat entries keep the parser free of mutable member state. Each entry
-    # records its section, key/value split, raw text and source line.
+    # Flat entries keep the parser free of mutable member state. Continuation
+    # lines are joined before key/value parsing; the complete section-name set
+    # is returned separately so empty sections are still known to exist.
     $entries = @()
+    $knownSectionNames = @{}
     $currentSection = ''
+    $buffer = ''
+    $bufferLine = 0
     $lineNumber = 0
     foreach ($rawLine in ($Text -split "`r`n|`n|`r")) {
         $lineNumber = $lineNumber + 1
@@ -143,31 +188,87 @@ function ConvertFrom-DriverPackageInf {
         if ($line.Length -eq 0) {
             continue
         }
-        if ($line -match '^\[([^\]]+)\]$') {
+        $continued = $false
+        if ($line.EndsWith('\', [System.StringComparison]::Ordinal)) {
+            $trailing = 0
+            $index = $line.Length - 1
+            while ($index -ge 0 -and $line[$index] -eq '\') {
+                $trailing = $trailing + 1
+                $index = $index - 1
+            }
+            if (($trailing % 2) -eq 1) {
+                $continued = $true
+                $line = $line.Substring(0, $line.Length - 1)
+            }
+        }
+        if ($buffer.Length -eq 0) {
+            $bufferLine = $lineNumber
+        }
+        $buffer += $line
+        if ($continued) {
+            continue
+        }
+        $logicalLine = $buffer
+        $logicalNumber = $bufferLine
+        $buffer = ''
+        if ($logicalLine -match '^\[([^\]]+)\]$') {
             $currentSection = $Matches[1].Trim()
+            $literalSection = ConvertTo-DriverPackageInfLiteralValue -Value $currentSection
+            if (-not $knownSectionNames.ContainsKey($literalSection)) {
+                $knownSectionNames.Add($literalSection, $true)
+            }
             continue
         }
         if ($currentSection.Length -eq 0) {
             continue
         }
-        $separator = $line.IndexOf('=')
+        $separator = $logicalLine.IndexOf('=')
         if ($separator -ge 0) {
             $entries += [pscustomobject]@{
                 Section = $currentSection
-                Key = $line.Substring(0, $separator).Trim()
-                Value = $line.Substring($separator + 1).Trim()
-                Raw = $line
+                Key = $logicalLine.Substring(0, $separator).Trim()
+                Value = $logicalLine.Substring($separator + 1).Trim()
+                Raw = $logicalLine
                 HasEquals = $true
-                Line = $lineNumber
+                Line = $logicalNumber
             }
         } else {
             $entries += [pscustomobject]@{
                 Section = $currentSection
-                Key = $line
+                Key = $logicalLine
                 Value = $null
-                Raw = $line
+                Raw = $logicalLine
                 HasEquals = $false
-                Line = $lineNumber
+                Line = $logicalNumber
+            }
+        }
+    }
+    if ($buffer.Length -gt 0 -and $currentSection.Length -gt 0) {
+        $separator = $buffer.IndexOf('=')
+        if ($separator -ge 0) {
+            $entries += [pscustomobject]@{
+                Section = $currentSection
+                Key = $buffer.Substring(0, $separator).Trim()
+                Value = $buffer.Substring($separator + 1).Trim()
+                Raw = $buffer
+                HasEquals = $true
+                Line = $bufferLine
+            }
+        } else {
+            $entries += [pscustomobject]@{
+                Section = $currentSection
+                Key = $buffer
+                Value = $null
+                Raw = $buffer
+                HasEquals = $false
+                Line = $bufferLine
+            }
+        }
+    }
+    if ($null -ne $SectionNames) {
+        foreach ($name in $knownSectionNames.Keys) {
+            if (-not $SectionNames.ContainsKey($name)) {
+                $SectionNames.Add($name, $true)
             }
         }
     }
@@ -214,6 +315,72 @@ function Split-DriverPackageInfList {
 function Resolve-DriverPackageInfValue {
     param([AllowEmptyString()] [string] $Value,
           [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings,
+          [int] $Depth = 0,
+          [switch] $PreserveUnresolved)
+
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return ''
+    }
+    if ($Depth -gt 8) {
+        return $Value
+    }
+    $literalMarker = [string][char]0xE000
+    $unresolvedMarker = [string][char]0xE001
+    $protected = $Value.Replace('%%', $literalMarker)
+    $result = [regex]::Replace($protected, '%([^%]+)%', {
+        param($match)
+        $name = $match.Groups[1].Value
+        if ($Strings.ContainsKey($name)) {
+            $replacement = [string]$Strings[$name]
+            $replacement = $replacement.Replace('%%', $literalMarker)
+            if ($PreserveUnresolved) {
+                Resolve-DriverPackageInfValue -Value $replacement -Strings $Strings `
+                    -Depth ($Depth + 1) -PreserveUnresolved
+            } elseif ($replacement -match '%[^%]+%') {
+                Resolve-DriverPackageInfValue -Value $replacement -Strings $Strings `
+                    -Depth ($Depth + 1)
+            } else {
+                $replacement
+            }
+        } else {
+            if ($PreserveUnresolved) {
+                $unresolvedMarker + $name + $unresolvedMarker
+            } else {
+                $match.Value
+            }
+        }
+    })
+    if ($PreserveUnresolved) {
+        return $result
+    }
+    return $result.Replace($literalMarker, '%').Replace($unresolvedMarker, '%')
+}
+
+function ConvertTo-DriverPackageInfLiteralValue {
+    param([AllowEmptyString()] [string] $Value)
+
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return ''
+    }
+    return $Value.Replace('%%', '%').Replace([string][char]0xE000, '%').Replace([string][char]0xE001, '%')
+}
+
+function Test-DriverPackageInfUnresolvedValue {
+    param([AllowEmptyString()] [string] $Value)
+
+    if ($null -eq $Value -or $Value.Length -eq 0) {
+        return $false
+    }
+    if ($Value.IndexOf([string][char]0xE001, [System.StringComparison]::Ordinal) -ge 0) {
+        return $true
+    }
+    $masked = $Value.Replace('%%', [string][char]0xE000)
+    return ($masked -match '%[^%]+%')
+}
+
+function Resolve-DriverPackageInfStringValue {
+    param([AllowEmptyString()] [string] $Value,
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Raw,
           [int] $Depth = 0)
 
     if ($null -eq $Value -or $Value.Length -eq 0) {
@@ -222,19 +389,23 @@ function Resolve-DriverPackageInfValue {
     if ($Depth -gt 8) {
         return $Value
     }
-    return [regex]::Replace($Value, '%([^%]+)%', {
+    $literalMarker = [string][char]0xE000
+    $unresolvedMarker = [string][char]0xE001
+    $protected = $Value.Replace('%%', $literalMarker)
+    return [regex]::Replace($protected, '%([^%]+)%', {
         param($match)
         $name = $match.Groups[1].Value
-        if ($Strings.ContainsKey($name)) {
-            Resolve-DriverPackageInfValue -Value $Strings[$name] -Strings $Strings -Depth ($Depth + 1)
+        if ($Raw.ContainsKey($name)) {
+            Resolve-DriverPackageInfStringValue -Value $Raw[$name] -Raw $Raw -Depth ($Depth + 1)
         } else {
-            $match.Value
+            $unresolvedMarker + $name + $unresolvedMarker
         }
     })
 }
 
 function Get-DriverPackageInfStrings {
-    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [object[]] $Entries)
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [object[]] $Entries,
+          [switch] $PreserveUnresolved)
 
     $raw = @{}
     $stringEntries = @($Entries | Where-Object -FilterScript {
@@ -247,7 +418,11 @@ function Get-DriverPackageInfStrings {
     }
     $resolved = @{}
     foreach ($key in $raw.Keys) {
-        $resolved.Add($key, (Resolve-DriverPackageInfValue -Value $raw[$key] -Strings $raw))
+        $value = Resolve-DriverPackageInfStringValue -Value $raw[$key] -Raw $raw
+        if (-not $PreserveUnresolved) {
+            $value = $value.Replace([string][char]0xE000, '%').Replace([string][char]0xE001, '%')
+        }
+        $resolved.Add($key, $value)
     }
     return $resolved
 }
@@ -276,7 +451,8 @@ function Test-DriverPackageInfRelativeReference {
 function Get-DriverPackageInfCatalogCandidates {
     param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [object[]] $Entries,
           [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings,
-          [Parameter(Mandatory = $true)] [string] $InfRelativePath)
+          [Parameter(Mandatory = $true)] [string] $InfRelativePath,
+          [AllowEmptyCollection()] [System.Collections.Hashtable] $Unresolved)
 
     $catalogs = @()
     $seen = @{}
@@ -287,19 +463,26 @@ function Get-DriverPackageInfCatalogCandidates {
         if ($entry.Key -notmatch '(?i)^CatalogFile(?:\.[A-Za-z0-9_.]+)?$') {
             continue
         }
-        $value = Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings
+        $value = Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings -PreserveUnresolved
         foreach ($item in (Split-DriverPackageInfList -Value $value)) {
             $candidate = Remove-DriverPackageInfQuote -Value $item
             if ([string]::IsNullOrWhiteSpace($candidate)) {
                 continue
             }
-            if ($candidate.IndexOfAny([char[]]@('*', '?', '[')) -ge 0 -or
-                -not (Test-DriverPackageInfRelativeReference -Path $candidate)) {
-                throw "CatalogFile in '$InfRelativePath' must be a relative file name without traversal, wildcards, or alternate data streams: '$candidate'."
+            $literal = ConvertTo-DriverPackageInfLiteralValue -Value $candidate
+            if (Test-DriverPackageInfUnresolvedValue -Value $candidate) {
+                if ($null -ne $Unresolved -and -not $Unresolved.ContainsKey($literal)) {
+                    $Unresolved.Add($literal, $true)
+                }
+                continue
             }
-            if (-not $seen.ContainsKey($candidate)) {
-                $seen.Add($candidate, $true)
-                $catalogs += $candidate
+            if ($literal.IndexOfAny([char[]]@('*', '?', '[')) -ge 0 -or
+                -not (Test-DriverPackageInfRelativeReference -Path $literal)) {
+                throw "CatalogFile in '$InfRelativePath' must be a relative file name without traversal, wildcards, or alternate data streams: '$literal'."
+            }
+            if (-not $seen.ContainsKey($literal)) {
+                $seen.Add($literal, $true)
+                $catalogs += $literal
             }
         }
     }
@@ -307,19 +490,28 @@ function Get-DriverPackageInfCatalogCandidates {
 }
 
 function Add-DriverPackageInfReference {
-    param([string[]] $List,
+    param([AllowEmptyCollection()] [string[]] $List,
           [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Seen,
+          [AllowEmptyCollection()] [System.Collections.Hashtable] $Unresolved,
           [AllowEmptyString()] [string] $Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
         return ,$List
     }
     $candidate = $Path.Trim()
-    if ($Seen.ContainsKey($candidate)) {
+    $isUnresolved = Test-DriverPackageInfUnresolvedValue -Value $candidate
+    $literal = ConvertTo-DriverPackageInfLiteralValue -Value $candidate
+    if ($isUnresolved) {
+        if ($null -ne $Unresolved -and -not $Unresolved.ContainsKey($literal)) {
+            $Unresolved.Add($literal, $true)
+        }
         return ,$List
     }
-    $Seen.Add($candidate, $true)
-    return ,($List + $candidate)
+    if ($Seen.ContainsKey($literal)) {
+        return ,$List
+    }
+    $Seen.Add($literal, $true)
+    return ,($List + $literal)
 }
 
 function Get-DriverPackageInfSectionArchitecture {
@@ -328,23 +520,100 @@ function Get-DriverPackageInfSectionArchitecture {
     if ([string]::IsNullOrWhiteSpace($SectionName)) {
         return ''
     }
-    $suffix = ''
-    if ($SectionName -match '(?i)^[^\.]+\.([A-Za-z0-9]+)(?:\.|$)') {
-        $suffix = $Matches[1].ToLowerInvariant()
+    $architecture = ''
+    foreach ($segment in ($SectionName -split '\.')) {
+        $candidate = $segment.ToLowerInvariant()
+        switch ($candidate) {
+            'amd64' { $architecture = 'amd64' }
+            'ntamd64' { $architecture = 'amd64' }
+            'x86' { $architecture = 'x86' }
+            'ntx86' { $architecture = 'x86' }
+            'arm64' { $architecture = 'arm64' }
+            'ntarm64' { $architecture = 'arm64' }
+            'arm' { $architecture = 'arm' }
+            'ntarm' { $architecture = 'arm' }
+            'ia64' { $architecture = 'ia64' }
+            'ntia64' { $architecture = 'ia64' }
+        }
     }
-    switch ($suffix) {
-        'amd64' { return 'amd64' }
-        'ntamd64' { return 'amd64' }
-        'x86' { return 'x86' }
-        'ntx86' { return 'x86' }
-        'arm64' { return 'arm64' }
-        'ntarm64' { return 'arm64' }
-        'arm' { return 'arm' }
-        'ntarm' { return 'arm' }
-        'ia64' { return 'ia64' }
-        'ntia64' { return 'ia64' }
-        default { return '' }
+    return $architecture
+}
+
+function Get-DriverPackageRequiredArchitectures {
+    param([string[]] $TargetOS)
+
+    if ($null -eq $TargetOS -or $TargetOS.Count -eq 0) {
+        return $null
     }
+    $set = @{}
+    foreach ($token in $TargetOS) {
+        foreach ($part in ($token -split ',')) {
+            $trimmed = $part.Trim()
+            if ($trimmed.Length -eq 0) {
+                continue
+            }
+            $segments = $trimmed -split '_'
+            $archToken = $segments[$segments.Count - 1].ToLowerInvariant()
+            $architecture = ''
+            switch ($archToken) {
+                'x64' { $architecture = 'amd64' }
+                'amd64' { $architecture = 'amd64' }
+                'x86' { $architecture = 'x86' }
+                'arm64' { $architecture = 'arm64' }
+                'arm' { $architecture = 'arm' }
+                'ia64' { $architecture = 'ia64' }
+            }
+            if ($architecture -eq '') {
+                return $null
+            }
+            if (-not $set.ContainsKey($architecture)) {
+                $set.Add($architecture, $true)
+            }
+        }
+    }
+    if ($set.Count -eq 0) {
+        return $null
+    }
+    return $set
+}
+
+function Test-DriverPackageInfSectionIncluded {
+    param(
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName,
+        [System.Collections.Hashtable] $RequiredArchitectures,
+        [switch] $IsSourceDisksSection,
+        [switch] $ReportUnknownArchitecture
+    )
+
+    $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $SectionName
+    if ($IsSourceDisksSection) {
+        $decorated = $SectionName -match '(?i)^SourceDisks(?:Names|Files)\.'
+        if ($decorated -and $architecture -eq '') {
+            if ($ReportUnknownArchitecture) {
+                return [pscustomobject]@{ Include = $false; Unknown = $true }
+            }
+            if ($null -ne $RequiredArchitectures -and $RequiredArchitectures.Count -gt 0) {
+                return [pscustomobject]@{ Include = $false; Unknown = $false }
+            }
+            return [pscustomobject]@{ Include = $true; Unknown = $false }
+        }
+    }
+    $hasNtDecoration = $SectionName -match '(?i)(?:^|\.)NT[A-Za-z0-9]+(?:\.|$)'
+    if ($architecture -eq '' -and $hasNtDecoration) {
+        if ($ReportUnknownArchitecture) {
+            return [pscustomobject]@{ Include = $false; Unknown = $true }
+        }
+        if ($null -ne $RequiredArchitectures -and $RequiredArchitectures.Count -gt 0) {
+            return [pscustomobject]@{ Include = $false; Unknown = $false }
+        }
+        return [pscustomobject]@{ Include = $true; Unknown = $false }
+    }
+    if ($architecture -ne '' -and $null -ne $RequiredArchitectures -and
+        $RequiredArchitectures.Count -gt 0 -and
+        -not $RequiredArchitectures.ContainsKey($architecture)) {
+        return [pscustomobject]@{ Include = $false; Unknown = $false }
+    }
+    return [pscustomobject]@{ Include = $true; Unknown = $false }
 }
 
 function Resolve-DriverPackageInfSourceDiskFile {
@@ -392,36 +661,89 @@ function Resolve-DriverPackageInfSourceDiskFile {
 
 function Get-DriverPackageInfReferences {
     param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [object[]] $Entries,
-          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings)
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings,
+          [System.Collections.Hashtable] $SectionNames,
+          [System.Collections.Hashtable] $RequiredArchitectures,
+          [switch] $ReportUnknownArchitecture)
 
     $references = @()
-    $unresolved = @()
+    $unresolved = @{}
     $seen = @{}
     $sourceDisks = @{}
     $sourceDisksByArch = @{}
     $sourceDiskPaths = @{}
     $sourceDiskPathsByArch = @{}
+    $knownSectionNames = @{}
+    if ($null -ne $SectionNames) {
+        foreach ($name in $SectionNames.Keys) {
+            $literal = ConvertTo-DriverPackageInfLiteralValue -Value ([string]$name)
+            if (-not $knownSectionNames.ContainsKey($literal)) {
+                $knownSectionNames.Add($literal, $true)
+            }
+        }
+    } else {
+        foreach ($entry in $Entries) {
+            $literal = ConvertTo-DriverPackageInfLiteralValue -Value $entry.Section
+            if (-not $knownSectionNames.ContainsKey($literal)) {
+                $knownSectionNames.Add($literal, $true)
+            }
+        }
+    }
+    if ($ReportUnknownArchitecture) {
+        foreach ($name in @($knownSectionNames.Keys)) {
+            $decision = Test-DriverPackageInfSectionIncluded -SectionName $name `
+                -RequiredArchitectures $RequiredArchitectures -IsSourceDisksSection `
+                -ReportUnknownArchitecture
+            if ($decision.Unknown -and -not $unresolved.ContainsKey($name)) {
+                $unresolved.Add($name, $true)
+            }
+        }
+    }
 
     # SourceDisksNames maps a disk id to its optional source subdirectory
     # (the fourth field: diskid = "desc"[,tagfile[,flags[,subdir]]]).
-    # Decorated sections take precedence over the generic section for their
-    # architecture.
     foreach ($entry in $Entries) {
+        $decision = Test-DriverPackageInfSectionIncluded -SectionName $entry.Section `
+            -RequiredArchitectures $RequiredArchitectures -IsSourceDisksSection `
+            -ReportUnknownArchitecture:$ReportUnknownArchitecture
+        if ($decision.Unknown) {
+            if (-not $unresolved.ContainsKey($entry.Section)) {
+                $unresolved.Add($entry.Section, $true)
+            }
+            continue
+        }
+        if (-not $decision.Include) {
+            continue
+        }
         if ($entry.Section -notmatch '(?i)^SourceDisksNames(?:\.|$)') {
             continue
         }
         if (-not $entry.HasEquals) {
             continue
         }
-        $diskId = Remove-DriverPackageInfQuote -Value (Resolve-DriverPackageInfValue -Value $entry.Key -Strings $Strings)
+        $diskId = Remove-DriverPackageInfQuote -Value (Resolve-DriverPackageInfValue -Value $entry.Key -Strings $Strings -PreserveUnresolved)
         if ([string]::IsNullOrWhiteSpace($diskId)) {
             continue
         }
-        $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
+        $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings -PreserveUnresolved))
         $diskPath = ''
         if ($values.Count -ge 4) {
             $diskPath = Remove-DriverPackageInfQuote -Value $values[3]
             $diskPath = $diskPath.TrimStart([char[]]@('\', '/'))
+        }
+        if ((Test-DriverPackageInfUnresolvedValue -Value $diskId) -or
+            (Test-DriverPackageInfUnresolvedValue -Value $diskPath)) {
+            foreach ($item in @($diskId, $diskPath)) {
+                if ([string]::IsNullOrWhiteSpace($item) -or
+                    -not (Test-DriverPackageInfUnresolvedValue -Value $item)) {
+                    continue
+                }
+                $literal = ConvertTo-DriverPackageInfLiteralValue -Value $item
+                if (-not $unresolved.ContainsKey($literal)) {
+                    $unresolved.Add($literal, $true)
+                }
+            }
+            continue
         }
         $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $entry.Section
         if ($architecture -eq '') {
@@ -441,17 +763,29 @@ function Get-DriverPackageInfReferences {
 
     # SourceDisksFiles maps package file names to their source subdirectory.
     foreach ($entry in $Entries) {
+        $decision = Test-DriverPackageInfSectionIncluded -SectionName $entry.Section `
+            -RequiredArchitectures $RequiredArchitectures -IsSourceDisksSection `
+            -ReportUnknownArchitecture:$ReportUnknownArchitecture
+        if ($decision.Unknown) {
+            if (-not $unresolved.ContainsKey($entry.Section)) {
+                $unresolved.Add($entry.Section, $true)
+            }
+            continue
+        }
+        if (-not $decision.Include) {
+            continue
+        }
         if ($entry.Section -notmatch '(?i)^SourceDisksFiles(?:\.|$)') {
             continue
         }
         if (-not $entry.HasEquals) {
             continue
         }
-        $name = Remove-DriverPackageInfQuote -Value (Resolve-DriverPackageInfValue -Value $entry.Key -Strings $Strings)
+        $name = Remove-DriverPackageInfQuote -Value (Resolve-DriverPackageInfValue -Value $entry.Key -Strings $Strings -PreserveUnresolved)
         if ([string]::IsNullOrWhiteSpace($name)) {
             continue
         }
-        $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
+        $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings -PreserveUnresolved))
         $diskId = ''
         $subdirectory = ''
         if ($values.Count -ge 1) {
@@ -460,6 +794,20 @@ function Get-DriverPackageInfReferences {
         if ($values.Count -ge 2) {
             $subdirectory = Remove-DriverPackageInfQuote -Value $values[1]
             $subdirectory = $subdirectory.TrimStart([char[]]@('\', '/'))
+        }
+        if ((Test-DriverPackageInfUnresolvedValue -Value $diskId) -or
+            (Test-DriverPackageInfUnresolvedValue -Value $subdirectory)) {
+            foreach ($item in @($diskId, $subdirectory)) {
+                if ([string]::IsNullOrWhiteSpace($item) -or
+                    -not (Test-DriverPackageInfUnresolvedValue -Value $item)) {
+                    continue
+                }
+                $literal = ConvertTo-DriverPackageInfLiteralValue -Value $item
+                if (-not $unresolved.ContainsKey($literal)) {
+                    $unresolved.Add($literal, $true)
+                }
+            }
+            continue
         }
         $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $entry.Section
         $diskPath = ''
@@ -515,35 +863,36 @@ function Get-DriverPackageInfReferences {
             if (-not $decoratedNames.ContainsKey($name)) {
                 $decoratedNames.Add($name, $true)
             }
-            $path = $archFiles[$name]
-            $references = Add-DriverPackageInfReference -List $references -Seen $seen -Path $path
+            $references = Add-DriverPackageInfReference -List $references -Seen $seen `
+                -Unresolved $unresolved -Path $archFiles[$name]
         }
     }
     foreach ($name in @($sourceDisks.Keys)) {
         if ($decoratedNames.ContainsKey($name)) {
             continue
         }
-        $path = $sourceDisks[$name]
-        $references = Add-DriverPackageInfReference -List $references -Seen $seen -Path $path
+        $references = Add-DriverPackageInfReference -List $references -Seen $seen `
+            -Unresolved $unresolved -Path $sourceDisks[$name]
     }
 
     # Second pass: CopyFiles directives, including @file and file-list section
-    # forms. [Strings] tokens and [Version] metadata are not install sections,
-    # so a token or value that merely looks like a directive is not treated as
-    # one. RenFiles entries are destination-side rename pairs and are skipped.
+    # forms. RenFiles entries are destination-side rename pairs and are skipped.
     foreach ($entry in $Entries) {
+        $decision = Test-DriverPackageInfSectionIncluded -SectionName $entry.Section `
+            -RequiredArchitectures $RequiredArchitectures `
+            -ReportUnknownArchitecture:$ReportUnknownArchitecture
+        if (-not $decision.Include) {
+            continue
+        }
         if ($entry.Section -ieq 'Strings' -or $entry.Section -ieq 'Version' -or
             $entry.Section -imatch '^SourceDisksFiles(?:\.|$)') {
             continue
         }
-        if (-not $entry.HasEquals) {
-            continue
-        }
-        if ($entry.Key -ine 'CopyFiles') {
+        if (-not $entry.HasEquals -or $entry.Key -ine 'CopyFiles') {
             continue
         }
         $referenceArchitecture = Get-DriverPackageInfSectionArchitecture -SectionName $entry.Section
-        $items = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
+        $items = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings -PreserveUnresolved))
         foreach ($item in $items) {
             $target = Remove-DriverPackageInfQuote -Value $item
             if ([string]::IsNullOrWhiteSpace($target)) {
@@ -555,20 +904,25 @@ function Get-DriverPackageInfReferences {
                 if ($null -ne $resolved) {
                     $clean = $resolved
                 }
-                $references = Add-DriverPackageInfReference -List $references -Seen $seen -Path $clean
+                $references = Add-DriverPackageInfReference -List $references -Seen $seen `
+                    -Unresolved $unresolved -Path $clean
                 continue
             }
+            $targetLiteral = ConvertTo-DriverPackageInfLiteralValue -Value $target
             $sectionEntries = @($Entries | Where-Object -FilterScript {
-                $_.Section -ieq $target
+                (ConvertTo-DriverPackageInfLiteralValue -Value $_.Section) -ieq $targetLiteral
             } -ErrorAction Stop)
             if ($sectionEntries.Count -eq 0) {
-                # Ambiguous or complex syntax is left to the caller as an
-                # unresolved reference rather than silently omitted.
-                $unresolved += $target
+                # An existing-but-empty section is a valid empty file list;
+                # only a missing section is an unresolved reference.
+                if (-not $knownSectionNames.ContainsKey($targetLiteral) -and
+                    -not $unresolved.ContainsKey($targetLiteral)) {
+                    $unresolved.Add($targetLiteral, $true)
+                }
                 continue
             }
             foreach ($line in $sectionEntries) {
-                $fields = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $line.Raw -Strings $Strings))
+                $fields = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $line.Raw -Strings $Strings -PreserveUnresolved))
                 if ($fields.Count -eq 0) {
                     continue
                 }
@@ -584,13 +938,15 @@ function Get-DriverPackageInfReferences {
                 if ($null -ne $resolved) {
                     $clean = $resolved
                 }
-                $references = Add-DriverPackageInfReference -List $references -Seen $seen -Path $clean
+                $references = Add-DriverPackageInfReference -List $references -Seen $seen `
+                    -Unresolved $unresolved -Path $clean
             }
         }
     }
+    $unresolvedNames = @($unresolved.Keys)
     return [pscustomobject]@{
         References = [string[]]$references
-        Unresolved = [string[]]$unresolved
+        Unresolved = [string[]]$unresolvedNames
     }
 }
 
@@ -1362,10 +1718,16 @@ function Invoke-DriverPackageVerification {
 
     foreach ($selected in $selectedInfs) {
         $text = Read-DriverPackageInfText -Path $selected.FullName
-        $entries = @(ConvertFrom-DriverPackageInf -Text $text)
-        $strings = Get-DriverPackageInfStrings -Entries $entries
+        $sectionNames = @{}
+        $entries = @(ConvertFrom-DriverPackageInf -Text $text -SectionNames $sectionNames)
+        $strings = Get-DriverPackageInfStrings -Entries $entries -PreserveUnresolved
+        $unresolvedCatalogs = @{}
         $catalogCandidates = @(Get-DriverPackageInfCatalogCandidates -Entries $entries `
-            -Strings $strings -InfRelativePath $selected.RelativePath)
+            -Strings $strings -InfRelativePath $selected.RelativePath -Unresolved $unresolvedCatalogs)
+        foreach ($unresolvedCatalog in @($unresolvedCatalogs.Keys)) {
+            $incompleteReasons += "Selected INF '$($selected.RelativePath)' has an unresolved catalog reference '$unresolvedCatalog'."
+            $cryptographicComplete = $false
+        }
         $infDirectory = Split-Path -Parent $selected.FullName -ErrorAction Stop
 
         $resolvedCandidates = @()
@@ -1408,7 +1770,9 @@ function Invoke-DriverPackageVerification {
             Test-Path -LiteralPath $_.FullName -PathType Leaf -ErrorAction Stop
         } -ErrorAction Stop)
         if ($catalogCandidates.Count -eq 0) {
-            $invalidReasons += "Selected INF '$($selected.RelativePath)' has no CatalogFile directive."
+            if ($unresolvedCatalogs.Count -eq 0) {
+                $invalidReasons += "Selected INF '$($selected.RelativePath)' has no CatalogFile directive."
+            }
         } elseif ($existingCandidates.Count -eq 0) {
             $invalidReasons += "Selected INF '$($selected.RelativePath)' has no existing declared catalog."
         }
@@ -1418,14 +1782,14 @@ function Invoke-DriverPackageVerification {
             existing_catalogs = [string[]]@($existingCandidates | ForEach-Object -Process { $_.RelativePath } -ErrorAction Stop)
         }
 
-        $referenceResult = Get-DriverPackageInfReferences -Entries $entries -Strings $strings
+        $referenceResult = Get-DriverPackageInfReferences -Entries $entries -Strings $strings `
+            -SectionNames $sectionNames -ReportUnknownArchitecture
         foreach ($unresolvedReference in @($referenceResult.Unresolved)) {
             $incompleteReasons += "Selected INF '$($selected.RelativePath)' contains a reference that could not be resolved: '$unresolvedReference'."
             $cryptographicComplete = $false
         }
         foreach ($reference in @($referenceResult.References)) {
-            if ($reference -match '%[^%]+%' -or
-                $reference.IndexOfAny([char[]]@('*', '?', '[')) -ge 0) {
+            if ($reference.IndexOfAny([char[]]@('*', '?', '[')) -ge 0) {
                 $incompleteReasons += "Selected INF '$($selected.RelativePath)' contains a reference that could not be resolved."
                 $cryptographicComplete = $false
                 continue
