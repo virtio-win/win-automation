@@ -517,11 +517,14 @@ function Resolve-DriverPackageInfValue {
     if ($null -eq $Value -or $Value.Length -eq 0) {
         return ''
     }
-    if ($Depth -gt 8) {
-        return $Value
-    }
     $literalMarker = [string][char]0xE000
     $unresolvedMarker = [string][char]0xE001
+    if ($Depth -gt 8) {
+        if ($PreserveUnresolved) {
+            return $Value.Replace('%%', $literalMarker)
+        }
+        return $Value.Replace('%%', '%').Replace($literalMarker, '%').Replace($unresolvedMarker, '%')
+    }
     $protected = $Value.Replace('%%', $literalMarker)
     $result = [regex]::Replace($protected, '%([^%]+)%', {
         param($match)
@@ -582,11 +585,11 @@ function Resolve-DriverPackageInfStringValue {
     if ($null -eq $Value -or $Value.Length -eq 0) {
         return ''
     }
-    if ($Depth -gt 8) {
-        return $Value
-    }
     $literalMarker = [string][char]0xE000
     $unresolvedMarker = [string][char]0xE001
+    if ($Depth -gt 8) {
+        return $Value.Replace('%%', $literalMarker)
+    }
     $protected = $Value.Replace('%%', $literalMarker)
     return [regex]::Replace($protected, '%([^%]+)%', {
         param($match)
@@ -713,29 +716,52 @@ function Add-DriverPackageInfReference {
     $List.Add($literal)
 }
 
-function Get-DriverPackageInfSectionArchitecture {
+function Get-DriverPackageInfSectionArchitectureState {
     param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
 
     if ([string]::IsNullOrWhiteSpace($SectionName)) {
-        return ''
+        return [pscustomobject]@{ Architecture = ''; Unknown = $false }
     }
     $architecture = ''
+    $unknown = $false
     foreach ($segment in ($SectionName -split '\.')) {
         $candidate = $segment.ToLowerInvariant()
+        $mapped = $null
+        $architectureLike = $false
         switch ($candidate) {
-            'amd64' { $architecture = 'amd64' }
-            'ntamd64' { $architecture = 'amd64' }
-            'x86' { $architecture = 'x86' }
-            'ntx86' { $architecture = 'x86' }
-            'arm64' { $architecture = 'arm64' }
-            'ntarm64' { $architecture = 'arm64' }
-            'arm' { $architecture = 'arm' }
-            'ntarm' { $architecture = 'arm' }
-            'ia64' { $architecture = 'ia64' }
-            'ntia64' { $architecture = 'ia64' }
+            'amd64' { $mapped = 'amd64'; $architectureLike = $true }
+            'ntamd64' { $mapped = 'amd64'; $architectureLike = $true }
+            'x86' { $mapped = 'x86'; $architectureLike = $true }
+            'ntx86' { $mapped = 'x86'; $architectureLike = $true }
+            'arm64' { $mapped = 'arm64'; $architectureLike = $true }
+            'ntarm64' { $mapped = 'arm64'; $architectureLike = $true }
+            'arm' { $mapped = 'arm'; $architectureLike = $true }
+            'ntarm' { $mapped = 'arm'; $architectureLike = $true }
+            'ia64' { $mapped = 'ia64'; $architectureLike = $true }
+            'ntia64' { $mapped = 'ia64'; $architectureLike = $true }
+            default {
+                if ($candidate -match '^nt[a-z0-9]+$') {
+                    $architectureLike = $true
+                }
+            }
+        }
+        if ($architectureLike) {
+            if ($null -eq $mapped) {
+                $architecture = ''
+                $unknown = $true
+            } else {
+                $architecture = $mapped
+                $unknown = $false
+            }
         }
     }
-    return $architecture
+    return [pscustomobject]@{ Architecture = $architecture; Unknown = $unknown }
+}
+
+function Get-DriverPackageInfSectionArchitecture {
+    param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
+
+    return (Get-DriverPackageInfSectionArchitectureState -SectionName $SectionName).Architecture
 }
 
 function Get-DriverPackageRequiredArchitectures {
@@ -784,28 +810,23 @@ function Test-DriverPackageInfSectionIncluded {
         [switch] $ReportUnknownArchitecture
     )
 
-    $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $SectionName
+    $state = Get-DriverPackageInfSectionArchitectureState -SectionName $SectionName
+    $architecture = [string]$state.Architecture
+    $architectureUnknown = [bool]$state.Unknown
     if ($IsSourceDisksSection) {
         $decorated = $SectionName -match '(?i)^SourceDisks(?:Names|Files)\.'
-        if ($decorated -and $architecture -eq '') {
+        if ($decorated -and ($architecture -eq '' -or $architectureUnknown)) {
             if ($ReportUnknownArchitecture) {
                 return [pscustomobject]@{ Include = $false; Unknown = $true }
             }
-            if ($null -ne $RequiredArchitectures -and $RequiredArchitectures.Count -gt 0) {
-                return [pscustomobject]@{ Include = $false; Unknown = $false }
-            }
-            return [pscustomobject]@{ Include = $true; Unknown = $false }
+            return [pscustomobject]@{ Include = $false; Unknown = $false }
         }
     }
-    $hasNtDecoration = $SectionName -match '(?i)(?:^|\.)NT[A-Za-z0-9]+(?:\.|$)'
-    if ($architecture -eq '' -and $hasNtDecoration) {
+    if ($architectureUnknown) {
         if ($ReportUnknownArchitecture) {
             return [pscustomobject]@{ Include = $false; Unknown = $true }
         }
-        if ($null -ne $RequiredArchitectures -and $RequiredArchitectures.Count -gt 0) {
-            return [pscustomobject]@{ Include = $false; Unknown = $false }
-        }
-        return [pscustomobject]@{ Include = $true; Unknown = $false }
+        return [pscustomobject]@{ Include = $false; Unknown = $false }
     }
     if ($architecture -ne '' -and $null -ne $RequiredArchitectures -and
         $RequiredArchitectures.Count -gt 0 -and
@@ -879,12 +900,11 @@ function Get-DriverPackageInfReferences {
                 $knownSectionNames.Add($literal, $true)
             }
         }
-    } else {
-        foreach ($section in $Sections) {
-            $literal = ConvertTo-DriverPackageInfLiteralValue -Value $section.Name
-            if (-not $knownSectionNames.ContainsKey($literal)) {
-                $knownSectionNames.Add($literal, $true)
-            }
+    }
+    foreach ($section in $Sections) {
+        $literal = ConvertTo-DriverPackageInfLiteralValue -Value $section.Name
+        if (-not $knownSectionNames.ContainsKey($literal)) {
+            $knownSectionNames.Add($literal, $true)
         }
     }
 
@@ -1079,7 +1099,7 @@ function Get-DriverPackageInfReferences {
             continue
         }
         if ($section.Name -ieq 'Strings' -or $section.Name -ieq 'Version' -or
-            $section.Name -imatch '^SourceDisksFiles(?:\.|$)') {
+            $section.Name -imatch '^SourceDisks(?:Names|Files)(?:\.|$)') {
             continue
         }
         foreach ($entry in $section.Entries) {
