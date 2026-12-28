@@ -1692,6 +1692,28 @@ function Select-DriverPackageRecord {
     return $null
 }
 
+function Add-DriverPackageBlockedResultEvidence {
+    param([Parameter(Mandatory = $true)] $Result)
+
+    $nested = [pscustomobject]@{
+        verification_status = [string](Get-DriverPackageObjectProperty -Object $Result -Name 'verification_status' -Default 'unknown')
+        signature_valid = [bool](Get-DriverPackageObjectProperty -Object $Result -Name 'signature_valid' -Default $false)
+        policy_trust = [string](Get-DriverPackageObjectProperty -Object $Result -Name 'policy_trust' -Default 'unknown')
+        exit_code = [int](Get-DriverPackageObjectProperty -Object $Result -Name 'exit_code' -Default 4)
+        checks = Get-DriverPackageObjectProperty -Object $Result -Name 'checks' -Default $null
+        signers = @(ConvertTo-DriverPackageObjectArray -Value (
+            Get-DriverPackageObjectProperty -Object $Result -Name 'signers' -Default @()))
+        signer_consistent = [bool](Get-DriverPackageObjectProperty -Object $Result -Name 'signer_consistent' -Default $false)
+        expected_certificate_thumbprint = Get-DriverPackageObjectProperty -Object $Result -Name 'expected_certificate_thumbprint' -Default $null
+        tools = Get-DriverPackageObjectProperty -Object $Result -Name 'tools' -Default $null
+        messages = Get-DriverPackageObjectProperty -Object $Result -Name 'messages' -Default $null
+        package = Get-DriverPackageObjectProperty -Object $Result -Name 'package' -Default $null
+    }
+    Add-Member -InputObject $Result -NotePropertyName verification `
+        -NotePropertyValue $nested -Force
+    return $Result
+}
+
 function New-DriverPackageStagingDirectory {
     param([Parameter(Mandatory = $true)] [string] $OutputParent)
 
@@ -1869,6 +1891,16 @@ function Invoke-DriverPackageInf2Cat {
     }
 }
 
+function Get-DriverPackageEmbeddedSignerCertificate {
+    param([Parameter(Mandatory = $true)] [string] $Path)
+
+    try {
+        return [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($Path)
+    } catch {
+        return $null
+    }
+}
+
 function Test-DriverPackageTimestampApplied {
     param([Parameter(Mandatory = $true)] [string] $Path)
 
@@ -1882,10 +1914,35 @@ function Test-DriverPackageTimestampApplied {
         }
         return ($null -ne $signature.TimeStamperCertificate)
     }
-    if ([string]$signature.SignatureType -ne 'Authenticode') {
-        # For a SYS, GAS SignatureType=Catalog describes the catalog that
-        # covers it, not the embedded signature. Its signer/timestamp must
-        # not be used as proof of an embedded RFC 3161 timestamp.
+
+    # Scope the timestamp to the embedded SYS signature. A catalog may cover
+    # the same file and carry its own timestamp, so GAS data is only accepted
+    # when it describes the same signer that CreateFromSignedFile finds in the
+    # file's embedded signature.
+    $embeddedSigner = Get-DriverPackageEmbeddedSignerCertificate -Path $Path
+    if ($null -eq $embeddedSigner) {
+        return $false
+    }
+    if ([string]$signature.SignatureType -ne 'Authenticode' -or
+        $null -eq $signature.SignerCertificate) {
+        return $false
+    }
+    $embeddedThumbprint = $embeddedSigner.GetCertHashString()
+    $gasThumbprint = $null
+    try {
+        $gasThumbprint = [string]$signature.SignerCertificate.Thumbprint
+    } catch {
+        $gasThumbprint = $null
+    }
+    if ([string]::IsNullOrWhiteSpace($gasThumbprint)) {
+        try {
+            $gasThumbprint = [string]$signature.SignerCertificate.GetCertHashString()
+        } catch {
+            $gasThumbprint = $null
+        }
+    }
+    if ([string]::IsNullOrWhiteSpace($gasThumbprint) -or
+        $gasThumbprint -ine $embeddedThumbprint) {
         return $false
     }
     return ($null -ne $signature.TimeStamperCertificate)
@@ -2141,7 +2198,12 @@ function New-DriverPackageManifest {
         $signatureType = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signature_type' -Default 'None')
         $signerSubject = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signer_subject' -Default '')
         $signerThumbprint = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signer_thumbprint' -Default '')
-        $timestamped = [bool](Get-DriverPackageObjectProperty -Object $gas -Name 'timestamped' -Default $false)
+        $recordedTimestamp = Get-DriverPackageObjectProperty -Object $signedFile -Name 'timestamped' -Default $null
+        if ($null -ne $recordedTimestamp) {
+            $timestamped = [bool]$recordedTimestamp
+        } else {
+            $timestamped = [bool](Get-DriverPackageObjectProperty -Object $gas -Name 'timestamped' -Default $false)
+        }
 
         $bindingCatalogs = [System.Collections.Generic.List[string]]::new()
         foreach ($binding in $bindingObservations) {
@@ -2795,7 +2857,11 @@ function Invoke-DriverPackageSign {
         Assert-DriverPackageStagedCopy -StagingRoot $stagingRoot `
             -RelativePaths $copyList -PlannedHashes $snapshot.Hashes
 
-        # Step 13: embed first, catalog second.
+        # Step 13: embed first, catalog second. Record timestamp presence at
+        # the moment each signature is created so a later catalog timestamp
+        # can never be attributed to the embedded SYS signature.
+        $sysTimestamped = @{}
+        $catalogTimestamped = @{}
         foreach ($relative in $sysToSign) {
             $target = Join-Path -Path $stagingRoot -ChildPath ($relative -replace '/', '\')
             $signResult = Invoke-DriverPackageSignTool -ToolPath $signTool.Path `
@@ -2816,7 +2882,17 @@ function Invoke-DriverPackageSign {
                     -SignerSubject $certificate.Subject -SignerThumbprint $certificate.Thumbprint
                 throw "signtool failed to embed-sign '$relative' (exit $($signResult.exit_code)). $diagnostic"
             }
-            if ($timestampEnabled -and -not (Test-DriverPackageTimestampApplied -Path $target)) {
+            $timestampApplied = $false
+            try {
+                $timestampApplied = Test-DriverPackageTimestampApplied -Path $target
+            } catch {
+                if ($timestampEnabled) {
+                    throw
+                }
+                $timestampApplied = $false
+            }
+            $sysTimestamped[$relative] = [bool]$timestampApplied
+            if ($timestampEnabled -and -not $timestampApplied) {
                 throw "The requested RFC 3161 timestamp is missing from '$relative'. No output was published."
             }
         }
@@ -2866,7 +2942,17 @@ function Invoke-DriverPackageSign {
                     -SignerSubject $certificate.Subject -SignerThumbprint $certificate.Thumbprint
                 throw "signtool failed to sign catalog '$($catalog.RelativePath)' (exit $($signResult.exit_code)). $diagnostic"
             }
-            if ($timestampEnabled -and -not (Test-DriverPackageTimestampApplied -Path $catalog.FullName)) {
+            $timestampApplied = $false
+            try {
+                $timestampApplied = Test-DriverPackageTimestampApplied -Path $catalog.FullName
+            } catch {
+                if ($timestampEnabled) {
+                    throw
+                }
+                $timestampApplied = $false
+            }
+            $catalogTimestamped[$catalog.RelativePath] = [bool]$timestampApplied
+            if ($timestampEnabled -and -not $timestampApplied) {
                 throw "The requested RFC 3161 timestamp is missing from catalog '$($catalog.RelativePath)'. No output was published."
             }
         }
@@ -2893,7 +2979,7 @@ function Invoke-DriverPackageSign {
                 throw "Post-sign verification did not establish a valid package signature. Staging was left behind at '$stagingRoot' because cleanup could not complete. Resolve the file lock and rerun to a new output directory; no retry was attempted."
             }
             $stagingActive = $false
-            return $verificationResult
+            return (Add-DriverPackageBlockedResultEvidence -Result $verificationResult)
         }
 
         if ($verificationStatus -eq 'valid_untrusted') {
@@ -2907,12 +2993,14 @@ function Invoke-DriverPackageSign {
             $signedFileRecords.Add([pscustomobject]@{
                 path = $relative
                 kind = 'embedded'
+                timestamped = [bool]$sysTimestamped[$relative]
             })
         }
         foreach ($catalog in $catalogRecords) {
             $signedFileRecords.Add([pscustomobject]@{
                 path = $catalog.RelativePath
                 kind = 'catalog'
+                timestamped = [bool]$catalogTimestamped[$catalog.RelativePath]
             })
         }
 

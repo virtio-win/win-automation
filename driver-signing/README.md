@@ -356,8 +356,11 @@ There is no implicit timestamp option. **Timestamping is off by default.**
 When `-TimestampUrl $timestampUrl` is explicitly supplied, the script adds
 `/tr $timestampUrl /td <algorithm>` before the file operand, validates the
 `signtool sign /?` help for `/tr` and `/td`, and requires a timestamp
-countersignature before publication. The URL is used only for signing and is
-never written to the manifest.
+countersignature before publication. Timestamp presence for a SYS is
+recorded immediately after its embedded signature is created and is scoped to
+the embedded signer via `CreateFromSignedFile`; a later catalog timestamp is
+never attributed to the SYS. The URL is used only for signing and is never
+written to the manifest.
 
 Inf2Cat is invoked with an argument array equivalent to:
 

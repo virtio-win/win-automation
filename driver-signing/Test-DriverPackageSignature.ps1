@@ -1437,19 +1437,43 @@ function Get-DriverPackageAuthenticodeObservation {
     # A catalog-covered SYS can be reported by GAS with the catalog's
     # SignatureType and signer/timestamp. Those fields describe the catalog,
     # not the embedded signature, so read the embedded signer directly from
-    # the file and do not inherit the catalog timestamp.
+    # the file. Timestamp presence is accepted only when GAS is describing
+    # that same embedded signer, never the catalog signature.
     $embeddedSignerAvailable = $true
-    if ($Role -eq 'sys' -and [string]$signature.SignatureType -ne 'Authenticode') {
+    if ($Role -eq 'sys') {
         $embeddedSigner = Get-DriverPackageEmbeddedSignerCertificate -Path $Path
-        if ($null -ne $embeddedSigner) {
-            $subject = $embeddedSigner.Subject
-            $thumbprint = $embeddedSigner.GetCertHashString()
-        } else {
+        if ($null -eq $embeddedSigner) {
             $subject = $null
             $thumbprint = $null
+            $timestamped = $false
             $embeddedSignerAvailable = $false
+        } else {
+            $subject = $embeddedSigner.Subject
+            $thumbprint = $embeddedSigner.GetCertHashString()
+            $embeddedSignerAvailable = $true
+            $gasThumbprint = $null
+            if ($null -ne $signer) {
+                try {
+                    $gasThumbprint = [string]$signer.Thumbprint
+                } catch {
+                    $gasThumbprint = $null
+                }
+                if ([string]::IsNullOrWhiteSpace($gasThumbprint)) {
+                    try {
+                        $gasThumbprint = [string]$signer.GetCertHashString()
+                    } catch {
+                        $gasThumbprint = $null
+                    }
+                }
+            }
+            if ([string]$signature.SignatureType -eq 'Authenticode' -and
+                -not [string]::IsNullOrWhiteSpace($gasThumbprint) -and
+                $gasThumbprint -ieq $thumbprint) {
+                $timestamped = ($null -ne $signature.TimeStamperCertificate)
+            } else {
+                $timestamped = $false
+            }
         }
-        $timestamped = $false
     }
 
     return [pscustomobject]@{
