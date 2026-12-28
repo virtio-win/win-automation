@@ -720,11 +720,19 @@ function Get-DriverPackageInfSectionArchitectureState {
     param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
 
     if ([string]::IsNullOrWhiteSpace($SectionName)) {
-        return [pscustomobject]@{ Architecture = ''; Unknown = $false }
+        return [pscustomobject]@{
+            Architecture = ''
+            Unknown = $false
+            Decorated = $false
+            UnrecognizedSuffix = $false
+        }
     }
     $architecture = ''
     $unknown = $false
+    $unrecognizedSuffix = $false
     $segments = $SectionName -split '\.'
+    $isSourceDisks = $SectionName -match '(?i)^SourceDisks(?:Names|Files)(?:\.|$)'
+    $decorated = $segments.Count -gt 1
     # The base section name is never an architecture source. Only decoration
     # segments after it participate in architecture resolution.
     $index = 1
@@ -776,9 +784,22 @@ function Get-DriverPackageInfSectionArchitectureState {
                 $architecture = $mapped
                 $unknown = $false
             }
+        } elseif ($isSourceDisks) {
+            # SourceDisksNames/SourceDisksFiles accept only a bare section,
+            # the neutral .NT decoration, or a recognized architecture.
+            $unrecognizedSuffix = $true
         }
     }
-    return [pscustomobject]@{ Architecture = $architecture; Unknown = $unknown }
+    if ($isSourceDisks -and $decorated -and $unrecognizedSuffix) {
+        $architecture = ''
+        $unknown = $true
+    }
+    return [pscustomobject]@{
+        Architecture = $architecture
+        Unknown = $unknown
+        Decorated = $decorated
+        UnrecognizedSuffix = $unrecognizedSuffix
+    }
 }
 
 function Get-DriverPackageInfSectionArchitecture {

@@ -527,11 +527,19 @@ function Get-DriverPackageInfSectionArchitectureState {
     param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
 
     if ([string]::IsNullOrWhiteSpace($SectionName)) {
-        return [pscustomobject]@{ Architecture = ''; Unknown = $false }
+        return [pscustomobject]@{
+            Architecture = ''
+            Unknown = $false
+            Decorated = $false
+            UnrecognizedSuffix = $false
+        }
     }
     $architecture = ''
     $unknown = $false
+    $unrecognizedSuffix = $false
     $segments = $SectionName -split '\.'
+    $isSourceDisks = $SectionName -match '(?i)^SourceDisks(?:Names|Files)(?:\.|$)'
+    $decorated = $segments.Count -gt 1
     # The base section name is never an architecture source. Only decoration
     # segments after it participate in architecture resolution.
     $index = 1
@@ -583,9 +591,22 @@ function Get-DriverPackageInfSectionArchitectureState {
                 $architecture = $mapped
                 $unknown = $false
             }
+        } elseif ($isSourceDisks) {
+            # SourceDisksNames/SourceDisksFiles accept only a bare section,
+            # the neutral .NT decoration, or a recognized architecture.
+            $unrecognizedSuffix = $true
         }
     }
-    return [pscustomobject]@{ Architecture = $architecture; Unknown = $unknown }
+    if ($isSourceDisks -and $decorated -and $unrecognizedSuffix) {
+        $architecture = ''
+        $unknown = $true
+    }
+    return [pscustomobject]@{
+        Architecture = $architecture
+        Unknown = $unknown
+        Decorated = $decorated
+        UnrecognizedSuffix = $unrecognizedSuffix
+    }
 }
 
 function Get-DriverPackageInfSectionArchitecture {
@@ -2165,19 +2186,24 @@ function Invoke-DriverPackageVerification {
         $catalogObservations = @($bindingObservations | Where-Object -FilterScript {
             $_.catalog -eq $catalog.RelativePath
         } -ErrorAction Stop)
-        $definitiveObservations = @($catalogObservations | Where-Object -FilterScript {
-            $_.classification -eq 'invalid'
+        $badDigestObservations = @($catalogObservations | Where-Object -FilterScript {
+            $_.classification -eq 'invalid' -and $_.detail -eq 'bad_digest'
         } -ErrorAction Stop)
         $unknownObservations = @($catalogObservations | Where-Object -FilterScript {
             $_.classification -eq 'unknown'
         } -ErrorAction Stop)
-        if ($catalogObservations.Count -eq 0 -or $definitiveObservations.Count -gt 0) {
+        if ($catalogObservations.Count -eq 0 -or $badDigestObservations.Count -gt 0) {
             $invalidReasons += "Catalog '$($catalog.RelativePath)' has no binding-valid member."
-        } elseif ($unknownObservations.Count -eq $catalogObservations.Count) {
-            # Every member observation is unknown: this is an incomplete
-            # cryptographic result, never a valid package or an invalid proof.
-            $incompleteReasons += "Catalog '$($catalog.RelativePath)' has no member whose binding could be established."
+        } elseif ($unknownObservations.Count -gt 0) {
+            # An absent member is not proof that the catalog is empty while
+            # another member observation is still unknown: that unknown could
+            # establish a valid binding. Mirror the per-file aggregation.
+            $incompleteReasons += "Catalog '$($catalog.RelativePath)' has no binding-valid member; some member observations were inconclusive."
             $cryptographicComplete = $false
+        } else {
+            # Only definitive absent-member observations remain, so the
+            # catalog is proven to have no binding-valid member.
+            $invalidReasons += "Catalog '$($catalog.RelativePath)' has no binding-valid member."
         }
     }
 

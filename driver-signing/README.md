@@ -477,7 +477,11 @@ required file set is the selected INF(s), every `.sys` recursively, and every
 file referenced by the selected INFs. Architecture is read only from
 decoration segments after the base section name; `NT` alone is
 architecture-neutral, and an unknown architecture decoration makes the result
-`incomplete` rather than silently omitting a file.
+`incomplete` rather than silently omitting a file. For `SourceDisksNames` and
+`SourceDisksFiles`, only the plain section, `.NT`, or a recognized architecture
+are accepted; any other suffix is an unknown decoration, not a generic
+section. A catalog with only absent-member observations is `invalid`; if an
+unknown member observation remains, the catalog is `incomplete` instead.
 
 One pinned WinVerifyTrust (WVT) helper supplies the primary evidence:
 
