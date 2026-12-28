@@ -633,7 +633,7 @@ function ConvertTo-DriverPackageOsTokenList {
     if ($tokens.Count -eq 0) {
         throw 'TargetOS is required and must contain at least one Inf2Cat OS token.'
     }
-    return $tokens
+    return ,([string[]]$tokens)
 }
 
 function Get-DriverPackageRequiredArchitectures {
@@ -1801,7 +1801,7 @@ function Invoke-DriverPackageVerification {
     }
 
     $normalizedTargetOS = $null
-    if ($null -ne $TargetOS -and $TargetOS.Count -gt 0) {
+    if ($null -ne $TargetOS -and @($TargetOS).Count -gt 0) {
         $normalizedTargetOS = ConvertTo-DriverPackageOsTokenList -TargetOS $TargetOS
     }
 
@@ -1839,7 +1839,7 @@ function Invoke-DriverPackageVerification {
     $allowedCatalogsByFile = @{}
     $infPlans = @()
     $requiredArchitectures = Get-DriverPackageRequiredArchitectures -TargetOS $normalizedTargetOS
-    if ($null -ne $normalizedTargetOS -and $normalizedTargetOS.Count -gt 0 -and $null -eq $requiredArchitectures) {
+    if ($null -ne $normalizedTargetOS -and @($normalizedTargetOS).Count -gt 0 -and $null -eq $requiredArchitectures) {
         $incompleteReasons += 'TargetOS architecture could not be determined; architecture-specific INF sections may be incomplete.'
         $cryptographicComplete = $false
     }

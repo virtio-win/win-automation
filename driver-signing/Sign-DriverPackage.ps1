@@ -226,7 +226,7 @@ function ConvertTo-DriverPackageOsTokenList {
     if ($tokens.Count -eq 0) {
         throw 'TargetOS is required and must contain at least one Inf2Cat OS token.'
     }
-    return $tokens.ToArray()
+    return ,($tokens.ToArray())
 }
 
 function Resolve-DriverPackageInfSelection {
