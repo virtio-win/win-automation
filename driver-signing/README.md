@@ -293,7 +293,7 @@ selected INFs and other payload are copied with hash verification.
 | `-InputDirectory` | Sign, required | Existing real staged package directory, not a reparse point. It is never modified. |
 | `-OutputDirectory` | Both, required | Sign: new directory to publish; its parent must exist and the output must not exist or reside inside the input. VerifyOnly: existing package to inspect. `-PackageDirectory` is a parameter alias. |
 | `-Inf` | Both, optional | Relative `.inf` path(s), without rooted paths, `..`, wildcards or ADS. Sign defaults to the sole root INF and requires explicit selection when several root INFs exist. VerifyOnly passes the selection through; its verifier defaults to all root INFs. |
-| `-TargetOS` | Sign, required | Inf2Cat OS token array; elements may also be comma-separated and are trimmed. Tokens may contain only letters, digits and `_`; empty and duplicate tokens are refused. Only Windows 10-or-later token families are accepted; Inf2Cat remains authoritative for tokens not recognized as legacy. |
+| `-TargetOS` | Sign, required; VerifyOnly, optional | Inf2Cat OS token array used to select architecture-specific INF sections; elements may also be comma-separated and are trimmed. Tokens may contain only letters, digits and `_`; empty and duplicate tokens are refused. Only Windows 10-or-later token families are accepted; Inf2Cat remains authoritative for tokens not recognized as legacy. VerifyOnly passes the selection to the verifier; an unknown architecture suffix is reported as `incomplete`. |
 | `-CertificateThumbprint` | Sign, optional | Exact 40-hex `CurrentUser\My` selector. Without it, use the unique default lab identity after confirmation. |
 | `-Inf2CatPath` | Sign, optional | Explicit `Inf2Cat.exe`; otherwise discover on `PATH`, then installed WDK bin directories. |
 | `-SignToolPath` | Both, optional | Explicit `signtool.exe`, otherwise discovered the same way. VerifyOnly passes it to the verifier. |
@@ -316,8 +316,8 @@ error: stage a coherent package or select the required INF. `Include`/`Needs`
 references to system INFs such as `machine.inf` or `netvwifibus.inf` are normal
 Windows INF behavior, not missing package files.
 
-Pre-Windows-10 token families such as `6_*`, `7_*`, `8_*`, `Server2008*`, and
-`Server2012*` are refused. Version 1 supports Windows 10-or-later SHA-256
+Pre-Windows-10 token families such as `6_*`, `7_*`, `8_*`, `Server2008*`,
+`Server2012*`, `Server8*`, and `Server6_3*` are refused. Version 1 supports Windows 10-or-later SHA-256
 catalog semantics only. `-Inf2CatTime Local` avoids false future-date rejection
 near midnight in UTC+ zones when the INF uses local `DriverVer` dates; use
 `-Inf2CatTime Utc` only when the staged INF dates follow that convention.
@@ -326,10 +326,13 @@ near midnight in UTC+ zones when the INF uses local `DriverVer` dates; use
 
 The package order is part of the safety contract:
 
-1. Validate parameters, paths, INF selection/references, tools, identity and
-   unsigned source state; compute the plan and source snapshot.
-2. Create a sibling staging directory, copy only the selected INFs and payload,
-   and verify the copied hashes.
+1. Validate parameters, paths, INF selection, tools and identity. Enumerate
+   the source, reject reparse points, establish that every source `.sys` and
+   `.cat` is unsigned, and compute the source snapshot.
+2. Run the INF reference preflight against that snapshot, recheck the source,
+   and create a sibling staging directory. Copy only the selected INFs and
+   payload, verify the copied hashes, and recheck the complete staging file
+   set and hashes before any signature operation.
 3. Embed-sign every staged `.sys`, recursively, using the selected identity.
 4. Run Inf2Cat against the staging root. It generates the declared catalogs
    only after the SYS bytes are final.
@@ -346,14 +349,15 @@ The native signing operation has this shape for each SYS and then each
 generated catalog:
 
 ```text
-signtool.exe sign /fd SHA256 /s My /sha1 <thumbprint> <file>
+signtool.exe sign /fd SHA256 /s My /sha1 <thumbprint> [/tr <url> /td <algorithm>] <file>
 ```
 
 There is no implicit timestamp option. **Timestamping is off by default.**
-When `-TimestampUrl $timestampUrl` is explicitly supplied, the script appends
-`/tr $timestampUrl /td <algorithm>`, validates that signtool advertises `/tr`
-and `/td`, and requires a timestamp countersignature before publication. The
-URL is used only for signing and is never written to the manifest.
+When `-TimestampUrl $timestampUrl` is explicitly supplied, the script adds
+`/tr $timestampUrl /td <algorithm>` before the file operand, validates the
+`signtool sign /?` help for `/tr` and `/td`, and requires a timestamp
+countersignature before publication. The URL is used only for signing and is
+never written to the manifest.
 
 Inf2Cat is invoked with an argument array equivalent to:
 
@@ -452,6 +456,7 @@ exit code; it does not copy, sign, create a manifest, or modify the package.
 |---|---|---|
 | `-PackageDirectory` | Required | Existing signed package directory; it must be a real directory, not a reparse point. |
 | `-Inf` | Optional | Relative INF selection. The default is every root `*.inf`; no root INF is an error. Explicit paths use the same safety validation as signing. |
+| `-TargetOS` | Optional | Inf2Cat OS token selection for architecture-specific INF sections. Unknown architecture suffixes are reported as `incomplete` rather than silently ignored. |
 | `-SignToolPath` | Optional | Explicit `signtool.exe`. An invalid explicit path is an operational error. If discovery finds no signtool, policy trust is `not_checked` and the result is `incomplete`, not successful. |
 | `-ExpectedCertificateThumbprint` | Optional | Exact 40-hex signer pin for every payload/catalog signer. |
 | `-Verify` | Optional switch | Interface-symmetry switch only; verification is already the default and this enables no mutation. |
@@ -464,9 +469,11 @@ binding, but does not call `ShouldProcess`; `-Confirm` changes no behavior.
 The verifier is read-only. It requires every selected INF to declare a
 `CatalogFile` and at least one corresponding catalog to exist. Every catalog
 in the package must be referenced by a selected INF; a stale or unrelated
-catalog is an error. The required file set is the selected INF(s), every `.sys`
-recursively, and every file referenced by the selected INFs. An unresolved INF
-reference makes the result `incomplete` rather than silently omitting a file.
+catalog makes the result `invalid` (exit `1`), not an operational error. The
+required file set is the selected INF(s), every `.sys` recursively, and every
+file referenced by the selected INFs. An unresolved INF reference, including
+an unknown architecture decoration, makes the result `incomplete` rather than
+silently omitting a file.
 
 One pinned WinVerifyTrust (WVT) helper supplies the primary evidence:
 
@@ -478,9 +485,12 @@ One pinned WinVerifyTrust (WVT) helper supplies the primary evidence:
   message text.
 
 `Get-AuthenticodeSignature` is a secondary observation for each `.sys` and
-`.cat`, including signature type, signer and timestamp presence. A `.sys`
-covered only by a catalog is not enough: it must have its own embedded
-Authenticode signature. Payload/catalog signer consistency is required.
+`.cat`, including signature type, signer and timestamp presence. When GAS
+reports `SignatureType = Catalog` for a `.sys`, that signer and timestamp
+belong to the catalog and are not used as the embedded identity; the embedded
+signer is read with `X509Certificate.CreateFromSignedFile`. A `.sys` covered
+only by a catalog is not enough: it must have its own embedded Authenticode
+signature. Payload/catalog signer consistency is required.
 
 When signtool is available, the verifier invokes `signtool verify /kp /v` for
 each catalog, each `.sys`, and each required file with its binding catalog.
@@ -493,8 +503,8 @@ signtool output is never parsed or used as classification evidence.
 |---|---|---|---:|---:|
 | `valid_trusted` | All required WVT bindings/signatures are trusted and every `/kp` check exits `0`. | `true` | `trusted` | `0` |
 | `valid_untrusted` | Bindings and signatures are valid; at least one required WVT result is trust-only, and `/kp` failures are consistent with those same untrusted items. | `true` | `not_trusted` | `2` |
-| `incomplete` | A WVT observation is unknown/unavailable, signtool is unavailable, or `/kp` is inconclusive or disagrees with WVT. | `true` only when all cryptographic/binding checks completed; otherwise `false` | `not_checked` or `unknown` | `3` |
-| `invalid` | WVT proved a bad digest/absent member, secondary Authenticode proved invalidity, a required file/signature is missing, a selected INF has no `CatalogFile` directive or its declared catalog is missing, or signers differ. | `false` | `unknown` or `not_trusted` | `1` |
+| `incomplete` | A WVT observation is unknown/unavailable, all members of a catalog are unknown, signtool is unavailable, or `/kp` is inconclusive, exits `2` (warning), or disagrees with WVT. | `true` only when all cryptographic/binding checks completed; otherwise `false` | `not_checked` or `unknown` | `3` |
+| `invalid` | WVT proved a bad digest/absent member, secondary Authenticode proved invalidity, a required file/signature is missing, a selected INF has no `CatalogFile` directive or its declared catalog is missing, a stale/unreferenced catalog is present, or signers differ. | `false` | `unknown` or `not_trusted` | `1` |
 | operational/usage error | Bad path, parameters, explicit tool path, or another failure before a verification result. A missing `CatalogFile` directive or declared catalog is `invalid` (exit `1`), not an operational error. There is no result object. | n/a | n/a | `4` |
 
 On a signing-only workstation, **`valid_untrusted` (exit `2`) is the expected
@@ -771,11 +781,14 @@ Integrity log on the target if needed.
 
 - **Missing INF-referenced files.** The signing preflight checks
   `SourceDisksFiles`, `CopyFiles`, `RenFiles`, `@file` entries and resolvable
-  `[Strings]` substitutions before staging. A definite missing file names the
-  selected INF and relative path. Fix the build/staging directory so the
-  complete payload is present, then rerun to a new output. Unresolved or
-  complex syntax is left to Inf2Cat; an Inf2Cat failure likewise means the
-  staged package is incomplete or invalid, not that the output can be reused.
+  `[Strings]` substitutions before staging. Both package parsers join
+  backslash-continuation lines, treat `%%` as a literal percent sign, and
+  track empty section names so an intentionally empty file-list section is
+  not mistaken for a missing one. A definite missing file names the selected
+  INF and relative path. Fix the build/staging directory so the complete
+  payload is present, then rerun to a new output. Unresolved or complex syntax
+  is left to Inf2Cat; an Inf2Cat failure likewise means the staged package is
+  incomplete or invalid, not that the output can be reused.
   `Include`/`Needs` references to system INFs such as `machine.inf` or
   `netvwifibus.inf` are normal and do not require copying those system INFs.
 
@@ -794,7 +807,8 @@ Integrity log on the target if needed.
 - **Wrong tool path or version.** `-Inf2CatPath` and `-SignToolPath` must name
   an existing, non-reparse `Inf2Cat.exe` or `signtool.exe` with the expected
   tool identity. Signing validates version metadata and the tool help banner
-  before mutation; timestamping additionally requires `/tr` and `/td` support.
+  before mutation (`Inf2Cat /?` or `signtool sign /?`); timestamping
+  additionally requires `/tr` and `/td` support.
   Automatic WDK discovery chooses the highest version and prefers x64 when
   versions tie. Use explicit paths when a particular WDK version is required.
   In the verifier, a bad explicit path is operational exit `4`; automatic
@@ -817,15 +831,17 @@ Integrity log on the target if needed.
   semantics. Select a Windows 10-or-later token accepted by the installed
   Inf2Cat; do not disguise a legacy target with a different token.
 
-- **Already-signed source `.sys`.** Every source `.sys` must have Authenticode
-  status `NotSigned`. Start again from the original unsigned build output, not
-  from a previously signed package or a manually signed SYS. The script never
-  replaces an existing embedded signature.
+- **Already-signed source `.sys`.** Every source `.sys` must be unsigned in a
+  WinVerifyTrust file-mode check (`TRUST_E_NOSIGNATURE`, `0x800B0100`). Start
+  again from the original unsigned build output, not from a previously signed
+  package or a manually signed SYS. The script never replaces an existing
+  embedded signature.
 
 - **Signed source or stale catalogs.** An unsigned source `.cat` is excluded
   and regenerated, but a signed source `.cat` is refused so a release or
   third-party catalog is not silently replaced. During verification, every
-  `.cat` in the package must be referenced by a selected INF. Remove stale or
+  `.cat` in the package must be referenced by a selected INF; a stale or
+  unrelated catalog makes the result `invalid` (exit `1`). Remove stale or
   unrelated catalogs by rebuilding/re-staging the intended package rather than
   deleting evidence from a signed output.
 
