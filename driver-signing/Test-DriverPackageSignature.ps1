@@ -18,6 +18,10 @@ Existing signed package directory to inspect.
 .PARAMETER Inf
 Optional INF paths relative to the package root. The default is every root
 *.inf file.
+.PARAMETER TargetOS
+Optional Inf2Cat OS tokens used to select architecture-specific INF sections.
+Unknown architecture suffixes are reported as incomplete rather than silently
+ignored.
 .PARAMETER SignToolPath
 Optional explicit signtool.exe. An explicitly supplied path must be valid. If
 omitted and discovery finds nothing, policy trust is reported as not_checked
@@ -46,6 +50,8 @@ param(
     [string] $PackageDirectory,
 
     [string[]] $Inf,
+
+    [string[]] $TargetOS,
 
     [string] $SignToolPath,
 
@@ -1005,7 +1011,7 @@ function Resolve-DriverPackageInfSelection {
             }
         }
     } else {
-        $rootInfs = @(Get-ChildItem -LiteralPath $PackagePath -Filter '*.inf' -File -Force -ErrorAction Stop |
+        $rootInfs = @(Get-ChildItem -LiteralPath $PackagePath -File -Force -ErrorAction Stop |
             Where-Object -FilterScript { $_.Extension -ieq '.inf' } -ErrorAction Stop)
         if ($rootInfs.Count -eq 0) {
             throw 'No root INF was found in PackageDirectory. Supply -Inf to select one explicitly.'
@@ -1377,6 +1383,16 @@ namespace DriverPackage.Native
     }
 }
 
+function Get-DriverPackageEmbeddedSignerCertificate {
+    param([Parameter(Mandatory = $true)] [string] $Path)
+
+    try {
+        return [System.Security.Cryptography.X509Certificates.X509Certificate]::CreateFromSignedFile($Path)
+    } catch {
+        return $null
+    }
+}
+
 function Get-DriverPackageAuthenticodeObservation {
     param([Parameter(Mandatory = $true)]
           [Alias('FilePath')]
@@ -1397,6 +1413,25 @@ function Get-DriverPackageAuthenticodeObservation {
     if ($null -ne $signature.TimeStamperCertificate) {
         $timestamped = $true
     }
+
+    # A catalog-covered SYS can be reported by GAS with the catalog's
+    # SignatureType and signer/timestamp. Those fields describe the catalog,
+    # not the embedded signature, so read the embedded signer directly from
+    # the file and do not inherit the catalog timestamp.
+    $embeddedSignerAvailable = $true
+    if ($Role -eq 'sys' -and [string]$signature.SignatureType -ne 'Authenticode') {
+        $embeddedSigner = Get-DriverPackageEmbeddedSignerCertificate -Path $Path
+        if ($null -ne $embeddedSigner) {
+            $subject = $embeddedSigner.Subject
+            $thumbprint = $embeddedSigner.GetCertHashString()
+        } else {
+            $subject = $null
+            $thumbprint = $null
+            $embeddedSignerAvailable = $false
+        }
+        $timestamped = $false
+    }
+
     return [pscustomobject]@{
         role = $Role
         status = [string]$signature.Status
@@ -1404,6 +1439,7 @@ function Get-DriverPackageAuthenticodeObservation {
         signer_subject = $subject
         signer_thumbprint = $thumbprint
         timestamped = [bool]$timestamped
+        embedded_signer_available = [bool]$embeddedSignerAvailable
     }
 }
 
@@ -1630,6 +1666,7 @@ function Invoke-DriverPackageVerification {
     param(
         [Parameter(Mandatory = $true)] [string] $PackageDirectory,
         [string[]] $Inf,
+        [string[]] $TargetOS,
         [string] $SignToolPath,
         [string] $ExpectedCertificateThumbprint,
         [switch] $Verify,
@@ -1687,6 +1724,11 @@ function Invoke-DriverPackageVerification {
     $declaredCatalogFullPaths = @{}
     $allowedCatalogsByFile = @{}
     $infPlans = @()
+    $requiredArchitectures = Get-DriverPackageRequiredArchitectures -TargetOS $TargetOS
+    if ($null -ne $TargetOS -and $TargetOS.Count -gt 0 -and $null -eq $requiredArchitectures) {
+        $incompleteReasons += 'TargetOS architecture could not be determined; architecture-specific INF sections may be incomplete.'
+        $cryptographicComplete = $false
+    }
 
     foreach ($selected in $selectedInfs) {
         if (-not $requiredSeen.ContainsKey($selected.FullName)) {
@@ -1699,7 +1741,7 @@ function Invoke-DriverPackageVerification {
         }
     }
 
-    $sysFiles = @(Get-ChildItem -LiteralPath $packagePath -Recurse -File -Filter '*.sys' -Force -ErrorAction Stop |
+    $sysFiles = @(Get-ChildItem -LiteralPath $packagePath -Recurse -File -Force -ErrorAction Stop |
         Where-Object -FilterScript { $_.Extension -ieq '.sys' } -ErrorAction Stop)
     foreach ($sys in $sysFiles) {
         $relative = Get-DriverPackageRelativePath -Root $packagePath -FullName $sys.FullName
@@ -1732,10 +1774,6 @@ function Invoke-DriverPackageVerification {
 
         $resolvedCandidates = @()
         foreach ($candidate in $catalogCandidates) {
-            if ($candidate -match '%[^%]+%') {
-                $incompleteReasons += "Selected INF '$($selected.RelativePath)' has an unresolved catalog reference."
-                continue
-            }
             $native = $candidate -replace '/', '\'
             $full = [System.IO.Path]::GetFullPath((Join-Path -Path $infDirectory -ChildPath $native -ErrorAction Stop))
             if (-not (Test-DriverPackagePathWithin -Parent $packagePath -Child $full)) {
@@ -1783,7 +1821,8 @@ function Invoke-DriverPackageVerification {
         }
 
         $referenceResult = Get-DriverPackageInfReferences -Entries $entries -Strings $strings `
-            -SectionNames $sectionNames -ReportUnknownArchitecture
+            -SectionNames $sectionNames -RequiredArchitectures $requiredArchitectures `
+            -ReportUnknownArchitecture
         foreach ($unresolvedReference in @($referenceResult.Unresolved)) {
             $incompleteReasons += "Selected INF '$($selected.RelativePath)' contains a reference that could not be resolved: '$unresolvedReference'."
             $cryptographicComplete = $false
@@ -1831,12 +1870,12 @@ function Invoke-DriverPackageVerification {
     }
 
     $actualCatalogs = @()
-    $catalogItems = @(Get-ChildItem -LiteralPath $packagePath -Recurse -File -Filter '*.cat' -Force -ErrorAction Stop |
+    $catalogItems = @(Get-ChildItem -LiteralPath $packagePath -Recurse -File -Force -ErrorAction Stop |
         Where-Object -FilterScript { $_.Extension -ieq '.cat' } -ErrorAction Stop)
     foreach ($catalog in @($catalogItems | Sort-Object -Property FullName -ErrorAction Stop)) {
         $relative = Get-DriverPackageRelativePath -Root $packagePath -FullName $catalog.FullName
         if (-not $declaredCatalogFullPaths.ContainsKey($catalog.FullName)) {
-            throw "The package contains a catalog that is not referenced by a selected INF: '$relative'."
+            $invalidReasons += "The package contains a stale or unreferenced catalog that is not referenced by a selected INF: '$relative'."
         }
         $actualCatalogs += [pscustomobject]@{
             RelativePath = $relative
@@ -2015,8 +2054,16 @@ function Invoke-DriverPackageVerification {
         $definitiveObservations = @($catalogObservations | Where-Object -FilterScript {
             $_.classification -eq 'invalid'
         } -ErrorAction Stop)
+        $unknownObservations = @($catalogObservations | Where-Object -FilterScript {
+            $_.classification -eq 'unknown'
+        } -ErrorAction Stop)
         if ($catalogObservations.Count -eq 0 -or $definitiveObservations.Count -gt 0) {
             $invalidReasons += "Catalog '$($catalog.RelativePath)' has no binding-valid member."
+        } elseif ($unknownObservations.Count -eq $catalogObservations.Count) {
+            # Every member observation is unknown: this is an incomplete
+            # cryptographic result, never a valid package or an invalid proof.
+            $incompleteReasons += "Catalog '$($catalog.RelativePath)' has no member whose binding could be established."
+            $cryptographicComplete = $false
         }
     }
 
@@ -2075,6 +2122,13 @@ function Invoke-DriverPackageVerification {
             signer_subject = $gas.signer_subject
             signer_thumbprint = $gas.signer_thumbprint
             timestamped = [bool]$gas.timestamped
+        }
+        $embeddedSignerAvailable = $true
+        if ($null -ne $gas.PSObject.Properties['embedded_signer_available']) {
+            $embeddedSignerAvailable = [bool]$gas.PSObject.Properties['embedded_signer_available'].Value
+        }
+        if (-not $embeddedSignerAvailable) {
+            $invalidReasons += "Payload '$relative' has no embedded Authenticode signature."
         }
         $gasInconclusive = ($gas.status -eq 'UnknownError')
         if ($gasInconclusive) {
@@ -2240,6 +2294,10 @@ function Invoke-DriverPackageVerification {
             }
             if (-not $kp.invoked) {
                 $kpInconclusive = $true
+            } elseif ($kp.exit_code -eq 2) {
+                # signtool exit 2 is a warning: preserve it as an
+                # inconclusive policy observation, never as trust or failure.
+                $kpInconclusive = $true
             } elseif ($catalogWvtClass -eq 'trusted') {
                 if ($kp.exit_code -ne 0) { $kpInconclusive = $true }
             } elseif ($catalogWvtClass -eq 'untrusted') {
@@ -2279,6 +2337,8 @@ function Invoke-DriverPackageVerification {
                 wvt_classification = $sysWvtClass
             }
             if (-not $kp.invoked) {
+                $kpInconclusive = $true
+            } elseif ($kp.exit_code -eq 2) {
                 $kpInconclusive = $true
             } elseif ($sysWvtClass -eq 'trusted') {
                 if ($kp.exit_code -ne 0) { $kpInconclusive = $true }
@@ -2322,6 +2382,8 @@ function Invoke-DriverPackageVerification {
                 wvt_classification = $bindingWvtClass
             }
             if (-not $kp.invoked) {
+                $kpInconclusive = $true
+            } elseif ($kp.exit_code -eq 2) {
                 $kpInconclusive = $true
             } elseif ($bindingWvtClass -eq 'trusted') {
                 if ($kp.exit_code -ne 0) { $kpInconclusive = $true }
@@ -2433,7 +2495,7 @@ function Invoke-DriverPackageVerification {
 if ($MyInvocation.InvocationName -ne '.') {
     try {
         $result = Invoke-DriverPackageVerification -PackageDirectory $PackageDirectory `
-            -Inf $Inf -SignToolPath $SignToolPath `
+            -Inf $Inf -TargetOS $TargetOS -SignToolPath $SignToolPath `
             -ExpectedCertificateThumbprint $ExpectedCertificateThumbprint `
             -Verify:$Verify -PassThru:$PassThru -WhatIf:$WhatIfPreference
         if ($null -ne $result) {

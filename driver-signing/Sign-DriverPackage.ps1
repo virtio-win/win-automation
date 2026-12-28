@@ -37,6 +37,8 @@ root INF is used; multiple root INFs require an explicit selection.
 .PARAMETER TargetOS
 One or more Inf2Cat OS tokens, for example 10_X64 and Server10_X64. Elements
 may be comma-separated. Only Windows 10-or-later token families are accepted.
+In VerifyOnly mode the optional value selects the architecture-specific INF
+sections used by the verifier.
 .PARAMETER CertificateThumbprint
 Exact CurrentUser\My selector, as 40 hex digits. If omitted, the unique
 CN=Lab Driver Test Signing identity with a private key is selected.
@@ -76,6 +78,7 @@ param(
     [string[]] $Inf,
 
     [Parameter(Mandatory = $true, ParameterSetName = 'Sign')]
+    [Parameter(ParameterSetName = 'VerifyOnly')]
     [string[]] $TargetOS,
 
     [Parameter(ParameterSetName = 'Sign')]
@@ -2328,6 +2331,7 @@ function Invoke-DriverPackageVerification {
     param(
         [Parameter(Mandatory = $true)] [string] $PackageDirectory,
         [string[]] $Inf,
+        [string[]] $TargetOS,
         [string] $SignToolPath,
         [string] $ExpectedCertificateThumbprint
     )
@@ -2345,9 +2349,19 @@ function Invoke-DriverPackageVerification {
     $verifierArguments = @{
         PackageDirectory = $PackageDirectory
         PassThru = $true
+        ErrorAction = 'Stop'
+        WhatIf = $false
+        Confirm = $false
+        Verbose = $false
+        Debug = $false
+        WarningAction = 'Continue'
+        InformationAction = 'Continue'
     }
     if ($null -ne $Inf -and $Inf.Count -gt 0) {
         $verifierArguments = $verifierArguments + @{ Inf = $Inf }
+    }
+    if ($null -ne $TargetOS -and $TargetOS.Count -gt 0) {
+        $verifierArguments = $verifierArguments + @{ TargetOS = $TargetOS }
     }
     if (-not [string]::IsNullOrWhiteSpace($SignToolPath)) {
         $verifierArguments = $verifierArguments + @{ SignToolPath = $SignToolPath }
@@ -2838,7 +2852,7 @@ function Invoke-DriverPackageSign {
         }
 
         $verificationResult = Invoke-DriverPackageVerification -PackageDirectory $stagingRoot `
-            -Inf $selectedInfFiles -SignToolPath $signTool.Path `
+            -Inf $selectedInfFiles -TargetOS $osTokens -SignToolPath $signTool.Path `
             -ExpectedCertificateThumbprint $certificate.Thumbprint
         if ($null -eq $verificationResult) {
             throw 'Post-sign verification failed with an operational error (exit 4). No output was published.'
@@ -2957,7 +2971,7 @@ if ($MyInvocation.InvocationName -ne '.') {
     try {
         if ($PSCmdlet.ParameterSetName -eq 'VerifyOnly') {
             $verifyResult = Invoke-DriverPackageVerification -PackageDirectory $OutputDirectory `
-                -Inf $Inf -SignToolPath $SignToolPath `
+                -Inf $Inf -TargetOS $TargetOS -SignToolPath $SignToolPath `
                 -ExpectedCertificateThumbprint $ExpectedCertificateThumbprint
             if ($null -eq $verifyResult) {
                 throw 'Driver package verification failed with an operational error (exit 4).'
