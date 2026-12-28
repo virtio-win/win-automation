@@ -1,25 +1,36 @@
 #Requires -Version 5.1
 <#
 .SYNOPSIS
-Plans a Windows driver-package signing operation, or refuses normal signing
-while the staged implementation is incomplete.
+Signs a staged Windows driver package into a new output directory, or verifies
+an existing package through the sibling verifier.
 .DESCRIPTION
-Read-only contract layer for the driver-package signing workflow. It resolves
-the selected package INFs, validates Inf2Cat and signtool, selects an existing
-CurrentUser\My signing identity, performs a conservative INF preflight, takes a
-deterministic source-tree snapshot, and emits a plan under -WhatIf.
+Staged driver-package signing workflow. The source package is never modified:
+the selected INFs and payload are copied to a unique sibling staging
+directory, every .sys is embedded-signed, Inf2Cat generates the catalog(s),
+the generated catalogs are validated and signed, the sibling
+Test-DriverPackageSignature.ps1 verifies the staged package, and only a
+signature-valid result is published with a no-replace directory move. A
+schema-v1 manifest records file/tree hashes, signer identity, native
+operations, and the nested verification result with local-only redaction.
 
-This revision deliberately has no staging, copy, signing, manifest, or publish
-path. A normal invocation stops after validation with an explicit
-not-yet-implemented error. -WhatIf performs no mutation and never prompts.
-The script is self-contained: it has no runtime dependency on maintenance
-helpers, the lab, or a target VM.
+-WhatIf performs the complete read-only discovery/validation and emits the
+plan without staging, prompting, or mutation. -Verify delegates read-only
+verification of an existing output directory to the sibling verifier. The
+script is self-contained: it has no runtime dependency on maintenance helpers,
+the lab, or a target VM.
 .PARAMETER InputDirectory
 Existing staged package directory. It must be a real directory, not a reparse
 point, and is never modified.
 .PARAMETER OutputDirectory
-New directory to publish. It must not exist, its parent must exist, and it may
-not be the input directory or live inside the input tree.
+Sign: new directory to publish. It must not exist, its parent must exist, and
+it may not be the input directory or live inside the input tree.
+VerifyOnly: existing package directory to inspect; -PackageDirectory is its
+verification-mode alias.
+.PARAMETER Verify
+Verify an existing package through the sibling Test-DriverPackageSignature.ps1.
+No copy, signing, manifest, or package mutation is performed.
+.PARAMETER ExpectedCertificateThumbprint
+Optional 40-hex signer pin passed to the sibling verifier in -Verify mode.
 .PARAMETER Inf
 Optional INF paths relative to the package root. Without a selection the sole
 root INF is used; multiple root INFs require an explicit selection.
@@ -56,9 +67,12 @@ param(
     [string] $InputDirectory,
 
     [Parameter(Mandatory = $true, ParameterSetName = 'Sign')]
+    [Parameter(Mandatory = $true, ParameterSetName = 'VerifyOnly')]
+    [Alias('PackageDirectory')]
     [string] $OutputDirectory,
 
     [Parameter(ParameterSetName = 'Sign')]
+    [Parameter(ParameterSetName = 'VerifyOnly')]
     [string[]] $Inf,
 
     [Parameter(Mandatory = $true, ParameterSetName = 'Sign')]
@@ -71,6 +85,7 @@ param(
     [string] $Inf2CatPath,
 
     [Parameter(ParameterSetName = 'Sign')]
+    [Parameter(ParameterSetName = 'VerifyOnly')]
     [string] $SignToolPath,
 
     [Parameter(ParameterSetName = 'Sign')]
@@ -84,7 +99,14 @@ param(
     [Parameter(ParameterSetName = 'Sign')]
     [string] $Inf2CatTime = 'Local',
 
+    [Parameter(Mandatory = $true, ParameterSetName = 'VerifyOnly')]
+    [switch] $Verify,
+
+    [Parameter(ParameterSetName = 'VerifyOnly')]
+    [string] $ExpectedCertificateThumbprint,
+
     [Parameter(ParameterSetName = 'Sign')]
+    [Parameter(ParameterSetName = 'VerifyOnly')]
     [switch] $PassThru
 )
 
@@ -94,7 +116,7 @@ $PSNativeCommandUseErrorActionPreference = $false
 
 $script:DriverPackageScriptVersion = '1.0.0'
 $script:DriverPackageTreeHashAlgorithm = 'sha256-relative-path-length-file-sha256-v1'
-$script:DriverPackageSigningNotImplementedMessage = 'Driver package signing is not yet implemented in this contract-only revision. Use -WhatIf to inspect the plan; no staging, copy, signing, manifest, or publish operation was performed.'
+$script:DriverPackageManifestName = 'driver-package-manifest.json'
 
 function ConvertTo-DriverPackageNormalizedPath {
     param([Parameter(Mandatory = $true)] [string] $Path)
@@ -240,7 +262,8 @@ function Resolve-DriverPackageInfSelection {
             })
         }
     } else {
-        $rootInfs = @(Get-ChildItem -LiteralPath $InputPath -Filter '*.inf' -File -Force -ErrorAction Stop)
+        $rootInfs = @(Get-ChildItem -LiteralPath $InputPath -Filter '*.inf' -File -Force -ErrorAction Stop |
+            Where-Object -FilterScript { $_.Extension -ieq '.inf' } -ErrorAction Stop)
         if ($rootInfs.Count -eq 0) {
             throw 'No root INF was found in InputDirectory. Supply -Inf to select one explicitly.'
         }
@@ -398,7 +421,7 @@ function Split-DriverPackageInfList {
 
 function Resolve-DriverPackageInfValue {
     param([AllowEmptyString()] [string] $Value,
-          [Parameter(Mandatory = $true)] [System.Collections.Hashtable] $Strings,
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings,
           [int] $Depth = 0)
 
     if ($null -eq $Value -or $Value.Length -eq 0) {
@@ -419,7 +442,7 @@ function Resolve-DriverPackageInfValue {
 }
 
 function Get-DriverPackageInfStrings {
-    param([Parameter(Mandatory = $true)] $Sections)
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] $Sections)
 
     $raw = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $section = @($Sections | Where-Object { $_.Name -ieq 'Strings' } | Select-Object -First 1)
@@ -459,8 +482,8 @@ function Test-DriverPackageInfRelativeReference {
 }
 
 function Get-DriverPackageInfCatalogCandidates {
-    param([Parameter(Mandatory = $true)] $Sections,
-          [Parameter(Mandatory = $true)] [System.Collections.Hashtable] $Strings,
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] $Sections,
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings,
           [Parameter(Mandatory = $true)] [string] $InfRelativePath)
 
     $catalogs = [System.Collections.Generic.List[string]]::new()
@@ -495,8 +518,8 @@ function Get-DriverPackageInfCatalogCandidates {
 }
 
 function Add-DriverPackageInfReference {
-    param([Parameter(Mandatory = $true)] [System.Collections.Generic.List[string]] $List,
-          [Parameter(Mandatory = $true)] [System.Collections.Hashtable] $Seen,
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Generic.List[string]] $List,
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Seen,
           [AllowEmptyString()] [string] $Path)
 
     if ([string]::IsNullOrWhiteSpace($Path)) {
@@ -510,17 +533,127 @@ function Add-DriverPackageInfReference {
     $List.Add($candidate)
 }
 
+function Get-DriverPackageInfSectionArchitecture {
+    param([Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $SectionName)
+
+    if ([string]::IsNullOrWhiteSpace($SectionName)) {
+        return ''
+    }
+    $suffix = ''
+    if ($SectionName -match '(?i)^[^\.]+\.([A-Za-z0-9]+)(?:\.|$)') {
+        $suffix = $Matches[1].ToLowerInvariant()
+    }
+    switch ($suffix) {
+        'amd64' { return 'amd64' }
+        'ntamd64' { return 'amd64' }
+        'x86' { return 'x86' }
+        'ntx86' { return 'x86' }
+        'arm64' { return 'arm64' }
+        'ntarm64' { return 'arm64' }
+        'arm' { return 'arm' }
+        'ntarm' { return 'arm' }
+        'ia64' { return 'ia64' }
+        'ntia64' { return 'ia64' }
+        default { return '' }
+    }
+}
+
+function Resolve-DriverPackageInfSourceDiskFile {
+    param(
+        [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $GenericMap,
+        [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $ArchMap,
+        [Parameter(Mandatory = $true)] [AllowEmptyString()] [string] $Name,
+        [AllowEmptyString()] [string] $Architecture
+    )
+
+    if (-not [string]::IsNullOrWhiteSpace($Architecture)) {
+        if ($ArchMap.ContainsKey($Architecture)) {
+            $archFiles = $ArchMap[$Architecture]
+            if ($archFiles.ContainsKey($Name)) {
+                return $archFiles[$Name]
+            }
+        }
+        if ($GenericMap.ContainsKey($Name)) {
+            return $GenericMap[$Name]
+        }
+        $archNames = @($ArchMap.Keys | Sort-Object -ErrorAction Stop)
+        foreach ($archName in $archNames) {
+            if ($archName -eq $Architecture) {
+                continue
+            }
+            $archFiles = $ArchMap[$archName]
+            if ($archFiles.ContainsKey($Name)) {
+                return $archFiles[$Name]
+            }
+        }
+    } else {
+        $archNames = @($ArchMap.Keys | Sort-Object -ErrorAction Stop)
+        foreach ($archName in $archNames) {
+            $archFiles = $ArchMap[$archName]
+            if ($archFiles.ContainsKey($Name)) {
+                return $archFiles[$Name]
+            }
+        }
+        if ($GenericMap.ContainsKey($Name)) {
+            return $GenericMap[$Name]
+        }
+    }
+    return $null
+}
+
 function Get-DriverPackageInfReferences {
-    param([Parameter(Mandatory = $true)] $Sections,
-          [Parameter(Mandatory = $true)] [System.Collections.Hashtable] $Strings)
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] $Sections,
+          [Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Hashtable] $Strings)
 
     $references = [System.Collections.Generic.List[string]]::new()
     $seen = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
     $sourceDisks = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $sourceDisksByArch = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $sourceDiskPaths = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    $sourceDiskPathsByArch = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+
+    # SourceDisksNames maps a disk id to its optional source subdirectory
+    # (the fourth field: diskid = "desc"[,tagfile[,flags[,subdir]]]).
+    # Decorated sections take precedence over the generic section for their
+    # architecture.
+    foreach ($section in $Sections) {
+        if ($section.Name -notmatch '(?i)^SourceDisksNames(?:\.|$)') {
+            continue
+        }
+        foreach ($entry in $section.Entries) {
+            if (-not $entry.HasEquals) {
+                continue
+            }
+            $diskId = Remove-DriverPackageInfQuote -Value (Resolve-DriverPackageInfValue -Value $entry.Key -Strings $Strings)
+            if ([string]::IsNullOrWhiteSpace($diskId)) {
+                continue
+            }
+            $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
+            $diskPath = ''
+            if ($values.Count -ge 4) {
+                $diskPath = Remove-DriverPackageInfQuote -Value $values[3]
+                $diskPath = $diskPath.TrimStart([char[]]@('\', '/'))
+            }
+            $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $section.Name
+            if ($architecture -eq '') {
+                if (-not $sourceDiskPaths.ContainsKey($diskId)) {
+                    $sourceDiskPaths[$diskId] = $diskPath
+                }
+            } else {
+                if (-not $sourceDiskPathsByArch.ContainsKey($architecture)) {
+                    $sourceDiskPathsByArch[$architecture] = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                $archDiskPaths = $sourceDiskPathsByArch[$architecture]
+                if (-not $archDiskPaths.ContainsKey($diskId)) {
+                    $archDiskPaths[$diskId] = $diskPath
+                }
+            }
+        }
+    }
 
     # First pass: SourceDisksFiles maps package file names to their source
-    # subdirectory. CopyFiles/RenFiles often name only the source file, so the
-    # mapping is needed to avoid a false missing-file result.
+    # subdirectory. CopyFiles often names only the source file, so the mapping
+    # is needed to avoid a false missing-file result.
     foreach ($section in $Sections) {
         if ($section.Name -notmatch '(?i)^SourceDisksFiles(?:\.|$)') {
             continue
@@ -534,38 +667,100 @@ function Get-DriverPackageInfReferences {
                 continue
             }
             $values = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
+            $diskId = ''
             $subdirectory = ''
+            if ($values.Count -ge 1) {
+                $diskId = Remove-DriverPackageInfQuote -Value $values[0]
+            }
             if ($values.Count -ge 2) {
                 $subdirectory = Remove-DriverPackageInfQuote -Value $values[1]
+                $subdirectory = $subdirectory.TrimStart([char[]]@('\', '/'))
             }
-            $combined = if ([string]::IsNullOrWhiteSpace($subdirectory)) {
+            $architecture = Get-DriverPackageInfSectionArchitecture -SectionName $section.Name
+            $diskPath = ''
+            $diskPathFound = $false
+            if ($architecture -ne '' -and $sourceDiskPathsByArch.ContainsKey($architecture)) {
+                $archDiskPaths = $sourceDiskPathsByArch[$architecture]
+                if ($archDiskPaths.ContainsKey($diskId)) {
+                    $diskPath = $archDiskPaths[$diskId]
+                    $diskPathFound = $true
+                }
+            }
+            if (-not $diskPathFound -and $sourceDiskPaths.ContainsKey($diskId)) {
+                $diskPath = $sourceDiskPaths[$diskId]
+            }
+            $prefix = ''
+            if (-not [string]::IsNullOrWhiteSpace($diskPath)) {
+                $prefix = $diskPath.TrimEnd([char[]]@('\', '/'))
+            }
+            if (-not [string]::IsNullOrWhiteSpace($subdirectory)) {
+                $subdirectory = $subdirectory.TrimEnd([char[]]@('\', '/'))
+                $prefix = if ([string]::IsNullOrWhiteSpace($prefix)) {
+                    $subdirectory
+                } else {
+                    $prefix + '\' + $subdirectory
+                }
+            }
+            $combined = if ([string]::IsNullOrWhiteSpace($prefix)) {
                 $name
             } else {
-                $subdirectory.TrimEnd([char[]]@('\', '/')) + '\' + $name
+                $prefix + '\' + $name
             }
-            if (-not $sourceDisks.ContainsKey($name)) {
-                $sourceDisks[$name] = $combined
+            if ($architecture -eq '') {
+                if (-not $sourceDisks.ContainsKey($name)) {
+                    $sourceDisks[$name] = $combined
+                }
+            } else {
+                if (-not $sourceDisksByArch.ContainsKey($architecture)) {
+                    $sourceDisksByArch[$architecture] = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+                }
+                $archFiles = $sourceDisksByArch[$architecture]
+                if (-not $archFiles.ContainsKey($name)) {
+                    $archFiles[$name] = $combined
+                }
             }
-            Add-DriverPackageInfReference -List $references -Seen $seen -Path $combined
         }
     }
 
+    # Decorated SourceDisksFiles entries take precedence over generic entries
+    # for the same file name. Add each architecture's path once.
+    $decoratedNames = [System.Collections.Hashtable]::new([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($archName in @($sourceDisksByArch.Keys)) {
+        $archFiles = $sourceDisksByArch[$archName]
+        foreach ($name in @($archFiles.Keys)) {
+            if (-not $decoratedNames.ContainsKey($name)) {
+                $decoratedNames[$name] = $true
+            }
+            $path = $archFiles[$name]
+            Add-DriverPackageInfReference -List $references -Seen $seen -Path $path
+        }
+    }
+    foreach ($name in @($sourceDisks.Keys)) {
+        if ($decoratedNames.ContainsKey($name)) {
+            continue
+        }
+        $path = $sourceDisks[$name]
+        Add-DriverPackageInfReference -List $references -Seen $seen -Path $path
+    }
+
     $addCopyReference = {
-        param([AllowEmptyString()] [string] $Name)
+        param([AllowEmptyString()] [string] $Name,
+              [AllowEmptyString()] [string] $Architecture)
         $clean = Remove-DriverPackageInfQuote -Value $Name
         if ([string]::IsNullOrWhiteSpace($clean)) {
             return
         }
-        if ($sourceDisks.ContainsKey($clean)) {
-            $clean = $sourceDisks[$clean]
+        $resolved = Resolve-DriverPackageInfSourceDiskFile -GenericMap $sourceDisks -ArchMap $sourceDisksByArch -Name $clean -Architecture $Architecture
+        if ($null -ne $resolved) {
+            $clean = $resolved
         }
         Add-DriverPackageInfReference -List $references -Seen $seen -Path $clean
     }
 
-    # Second pass: CopyFiles/RenFiles directives, including @file and
-    # file-list section forms. [Strings] tokens and [Version] metadata are not
-    # install sections, so a token or value that merely looks like a directive
-    # is not treated as one.
+    # Second pass: CopyFiles directives, including @file and file-list section
+    # forms. [Strings] tokens and [Version] metadata are not install sections,
+    # so a token or value that merely looks like a directive is not treated as
+    # one. RenFiles entries are destination-side rename pairs and are skipped.
     foreach ($section in $Sections) {
         if ($section.Name -ieq 'Strings' -or $section.Name -ieq 'Version' -or
             $section.Name -imatch '^SourceDisksFiles(?:\.|$)') {
@@ -575,9 +770,12 @@ function Get-DriverPackageInfReferences {
             if (-not $entry.HasEquals) {
                 continue
             }
-            if ($entry.Key -ine 'CopyFiles' -and $entry.Key -ine 'RenFiles') {
+            # RenFiles entries are destination-side rename pairs; neither
+            # name is a package source, so only CopyFiles contributes.
+            if ($entry.Key -ine 'CopyFiles') {
                 continue
             }
+            $referenceArchitecture = Get-DriverPackageInfSectionArchitecture -SectionName $section.Name
             $items = @(Split-DriverPackageInfList -Value (Resolve-DriverPackageInfValue -Value $entry.Value -Strings $Strings))
             foreach ($item in $items) {
                 $target = Remove-DriverPackageInfQuote -Value $item
@@ -585,7 +783,7 @@ function Get-DriverPackageInfReferences {
                     continue
                 }
                 if ($target.StartsWith('@', [System.StringComparison]::Ordinal)) {
-                    & $addCopyReference ($target.Substring(1))
+                    & $addCopyReference ($target.Substring(1)) $referenceArchitecture
                     continue
                 }
                 $targetSection = @($Sections | Where-Object { $_.Name -ieq $target } | Select-Object -First 1)
@@ -608,7 +806,7 @@ function Get-DriverPackageInfReferences {
                             $source = $second
                         }
                     }
-                    & $addCopyReference $source
+                    & $addCopyReference $source $referenceArchitecture
                 }
             }
         }
@@ -639,7 +837,7 @@ function Get-DriverPackageToolFileVersion {
 }
 
 function Add-DriverPackageToolCandidate {
-    param([Parameter(Mandatory = $true)] [System.Collections.Generic.List[object]] $Candidates,
+    param([Parameter(Mandatory = $true)] [AllowEmptyCollection()] [System.Collections.Generic.List[object]] $Candidates,
           [Parameter(Mandatory = $true)] [string] $Path,
           [System.Version] $Version,
           [Parameter(Mandatory = $true)] [string] $Architecture)
@@ -662,6 +860,7 @@ function Add-DriverPackageToolCandidate {
         Version = $Version
         Architecture = $Architecture
         ArchitectureRank = if ($Architecture -eq 'x64') { 0 } else { 1 }
+        Discovery = 'WDK'
     })
 }
 
@@ -963,6 +1162,7 @@ function Get-DriverPackageSourceSnapshot {
         $byPath[$entry.RelativePath] = $entry
     }
 
+    $hashes = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
     $memory = [System.IO.MemoryStream]::new()
     $writer = $null
     try {
@@ -971,6 +1171,7 @@ function Get-DriverPackageSourceSnapshot {
         foreach ($relative in $paths) {
             $entry = $byPath[$relative]
             $fileHash = (Get-FileHash -LiteralPath $entry.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+            $hashes[$relative] = $fileHash
             $length = $entry.Length.ToString([System.Globalization.CultureInfo]::InvariantCulture)
             $writer.WriteLine(('{0}|{1}|{2}' -f $relative, $length, $fileHash))
         }
@@ -996,8 +1197,690 @@ function Get-DriverPackageSourceSnapshot {
         TreeSha256 = $digest
         TreeHashAlgorithm = $script:DriverPackageTreeHashAlgorithm
         Files = [string[]]$paths
+        Hashes = $hashes
     }
 }
+
+function Get-DriverPackageObjectProperty {
+    param($Object,
+          [Parameter(Mandatory = $true)] [string] $Name,
+          $Default = $null)
+
+    if ($null -eq $Object) {
+        return $Default
+    }
+    $property = $Object.PSObject.Properties[$Name]
+    if ($null -eq $property) {
+        return $Default
+    }
+    return $property.Value
+}
+
+function ConvertTo-DriverPackageObjectArray {
+    param($Value)
+
+    if ($null -eq $Value) {
+        return @()
+    }
+    return @($Value | Where-Object { $null -ne $_ })
+}
+
+function Select-DriverPackageRecord {
+    param($Items,
+          [Parameter(Mandatory = $true)] [string] $Property,
+          [Parameter(Mandatory = $true)] [string] $Value)
+
+    foreach ($item in @(ConvertTo-DriverPackageObjectArray -Value $Items)) {
+        $candidate = Get-DriverPackageObjectProperty -Object $item -Name $Property -Default $null
+        if ($null -ne $candidate -and [string]$candidate -eq $Value) {
+            return $item
+        }
+    }
+    return $null
+}
+
+function New-DriverPackageStagingDirectory {
+    param([Parameter(Mandatory = $true)] [string] $OutputParent)
+
+    do {
+        $leaf = '.p14s-' + [Guid]::NewGuid().ToString('N').Substring(0, 10)
+        $path = Join-Path -Path $OutputParent -ChildPath $leaf
+    } while (Test-Path -LiteralPath $path -ErrorAction Stop)
+    [void][System.IO.Directory]::CreateDirectory($path)
+    return $path
+}
+
+function Copy-DriverPackageSelectedFile {
+    param(
+        [Parameter(Mandatory = $true)] [string] $InputRoot,
+        [Parameter(Mandatory = $true)] [string] $StagingRoot,
+        [Parameter(Mandatory = $true)] [string[]] $RelativePaths
+    )
+
+    $copied = [System.Collections.Generic.List[object]]::new()
+    foreach ($relative in $RelativePaths) {
+        $native = $relative -replace '/', '\'
+        $source = Join-Path -Path $InputRoot -ChildPath $native
+        $destination = Join-Path -Path $StagingRoot -ChildPath $native
+        $destinationDirectory = Split-Path -Parent $destination
+        if (-not [System.IO.Directory]::Exists($destinationDirectory)) {
+            [void][System.IO.Directory]::CreateDirectory($destinationDirectory)
+        }
+        [System.IO.File]::Copy($source, $destination, $false)
+        $copied.Add([pscustomobject]@{
+            RelativePath = $relative
+            Source = $source
+            Destination = $destination
+        })
+    }
+    return $copied.ToArray()
+}
+
+function Assert-DriverPackageCopiedFile {
+    param([Parameter(Mandatory = $true)] [object[]] $CopiedFiles,
+          [Parameter(Mandatory = $true)] [System.Collections.Hashtable] $PlannedHashes)
+
+    foreach ($entry in $CopiedFiles) {
+        $destinationHash = (Get-FileHash -LiteralPath $entry.Destination -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+        if (-not $PlannedHashes.ContainsKey($entry.RelativePath) -or
+            $PlannedHashes[$entry.RelativePath] -ne $destinationHash) {
+            throw "Copy verification failed for '$($entry.RelativePath)'."
+        }
+    }
+}
+
+function Invoke-DriverPackageSignTool {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $ToolPath,
+        [Parameter(Mandatory = $true)] [string] $FilePath,
+        [Parameter(Mandatory = $true)] [string] $CertificateThumbprint,
+        [string] $TimestampUrl,
+        [string] $TimestampDigestAlgorithm
+    )
+
+    $arguments = @(
+        'sign',
+        '/fd', 'SHA256',
+        '/s', 'My',
+        '/sha1', $CertificateThumbprint,
+        $FilePath
+    )
+    if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+        $algorithm = if ([string]::IsNullOrWhiteSpace($TimestampDigestAlgorithm)) {
+            'SHA256'
+        } else {
+            $TimestampDigestAlgorithm
+        }
+        $arguments += @('/tr', $TimestampUrl, '/td', $algorithm)
+    }
+
+    $outputText = ''
+    $exitCode = -1
+    try {
+        $outputText = & {
+            $ErrorActionPreference = 'Continue'
+            & $ToolPath @arguments 2>&1 | Out-String
+        }
+        $exitCode = $LASTEXITCODE
+    } catch {
+        $outputText = $_.Exception.Message
+        $exitCode = -1
+    }
+    if ($null -eq $outputText) {
+        $outputText = ''
+    }
+    return [pscustomobject]@{
+        exit_code = [int]$exitCode
+        succeeded = ($exitCode -eq 0)
+        arguments = [string[]]$arguments
+        output = $outputText
+    }
+}
+
+function Invoke-DriverPackageInf2Cat {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $ToolPath,
+        [Parameter(Mandatory = $true)] [string] $StagingRoot,
+        [Parameter(Mandatory = $true)] [string[]] $TargetOS,
+        [ValidateSet('Local', 'Utc')] [string] $Inf2CatTime = 'Local'
+    )
+
+    $arguments = [System.Collections.Generic.List[string]]::new()
+    if ($Inf2CatTime -eq 'Local') {
+        $arguments.Add('/uselocaltime')
+    }
+    $arguments.Add(('/driver:{0}' -f $StagingRoot))
+    $arguments.Add(('/os:{0}' -f ($TargetOS -join ',')))
+    $argumentArray = $arguments.ToArray()
+
+    $outputText = ''
+    $exitCode = -1
+    Push-Location -LiteralPath $StagingRoot -ErrorAction Stop
+    try {
+        $outputText = & {
+            $ErrorActionPreference = 'Continue'
+            & $ToolPath @argumentArray 2>&1 | Out-String
+        }
+        $exitCode = $LASTEXITCODE
+    } catch {
+        $outputText = $_.Exception.Message
+        $exitCode = -1
+    } finally {
+        Pop-Location -ErrorAction SilentlyContinue
+    }
+    if ($null -eq $outputText) {
+        $outputText = ''
+    }
+    return [pscustomobject]@{
+        exit_code = [int]$exitCode
+        succeeded = ($exitCode -eq 0)
+        arguments = [string[]]$argumentArray
+        output = $outputText
+        staging_root = $StagingRoot
+    }
+}
+
+function Test-DriverPackageTimestampApplied {
+    param([Parameter(Mandatory = $true)] [string] $Path)
+
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path -ErrorAction Stop
+    return ($null -ne $signature.TimeStamperCertificate)
+}
+
+function ConvertTo-DriverPackageSafeDiagnostic {
+    param([AllowEmptyString()] [string] $Text,
+          [string[]] $LocalRoots = @(),
+          [string[]] $ToolPaths = @(),
+          [string] $TimestampUrl)
+
+    if ($null -eq $Text) {
+        return ''
+    }
+    $safe = $Text
+    foreach ($root in @($LocalRoots)) {
+        if (-not [string]::IsNullOrWhiteSpace($root)) {
+            $safe = $safe.Replace($root, '<local-path>')
+        }
+    }
+    foreach ($tool in @($ToolPaths)) {
+        if (-not [string]::IsNullOrWhiteSpace($tool)) {
+            $safe = $safe.Replace($tool, '<tool-path>')
+            $directory = Split-Path -Parent $tool
+            if (-not [string]::IsNullOrWhiteSpace($directory)) {
+                $safe = $safe.Replace($directory, '<tool-directory>')
+            }
+        }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($TimestampUrl)) {
+        $safe = $safe.Replace($TimestampUrl, '<timestamp-url>')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:USERPROFILE)) {
+        $safe = $safe.Replace($env:USERPROFILE, '<user-profile>')
+    }
+    if (-not [string]::IsNullOrWhiteSpace($env:COMPUTERNAME)) {
+        $safe = $safe.Replace($env:COMPUTERNAME, '<machine-name>')
+    }
+    $safe = $safe -replace '[\x00-\x08\x0B\x0C\x0E-\x1F\x7F]', ''
+    $lines = @($safe -split "`r`n|`n|`r")
+    if ($lines.Count -gt 20) {
+        $lines = @($lines[0..19])
+    }
+    $safe = ($lines -join [Environment]::NewLine)
+    if ($safe.Length -gt 4000) {
+        $safe = $safe.Substring(0, 4000)
+    }
+    return $safe
+}
+
+function Assert-DriverPackageGeneratedCatalog {
+    param(
+        [Parameter(Mandatory = $true)] [string] $StagingRoot,
+        [Parameter(Mandatory = $true)] [object[]] $CatalogPlan
+    )
+
+    $catalogItems = @(Get-ChildItem -LiteralPath $StagingRoot -Recurse -File -Filter '*.cat' -Force -ErrorAction Stop |
+        Where-Object -FilterScript { $_.Extension -ieq '.cat' } -ErrorAction Stop)
+    if ($catalogItems.Count -eq 0) {
+        throw 'Inf2Cat completed but generated no catalog.'
+    }
+    $records = [System.Collections.Generic.List[object]]::new()
+    foreach ($item in $catalogItems) {
+        $fullPath = [System.IO.Path]::GetFullPath($item.FullName)
+        if (-not (Test-DriverPackagePathWithin -Parent $StagingRoot -Child $fullPath)) {
+            throw 'Inf2Cat generated a catalog outside the staging root.'
+        }
+        if ($item.Length -le 0) {
+            $relative = Get-DriverPackageRelativePath -Root $StagingRoot -FullName $item.FullName
+            throw "Inf2Cat generated an empty catalog '$relative'."
+        }
+        $relative = Get-DriverPackageRelativePath -Root $StagingRoot -FullName $item.FullName
+        $signature = Get-AuthenticodeSignature -LiteralPath $item.FullName -ErrorAction Stop
+        if ($signature.Status -ne 'NotSigned') {
+            throw "Generated catalog '$relative' must be unsigned before signing."
+        }
+        $records.Add([pscustomobject]@{
+            RelativePath = $relative
+            FullName = $item.FullName
+        })
+    }
+
+    foreach ($plan in $CatalogPlan) {
+        $infNative = ([string]$plan.inf) -replace '/', '\'
+        $infFull = Join-Path -Path $StagingRoot -ChildPath $infNative
+        $infDirectory = Split-Path -Parent $infFull
+        $found = $false
+        foreach ($candidate in @($plan.catalogs)) {
+            $candidateNative = ([string]$candidate) -replace '/', '\'
+            $candidateFull = [System.IO.Path]::GetFullPath(
+                (Join-Path -Path $infDirectory -ChildPath $candidateNative))
+            if (-not (Test-DriverPackagePathWithin -Parent $StagingRoot -Child $candidateFull)) {
+                throw "Declared catalog '$candidate' for '$($plan.inf)' resolves outside the staging root."
+            }
+            if (Test-Path -LiteralPath $candidateFull -PathType Leaf -ErrorAction Stop) {
+                $found = $true
+                break
+            }
+        }
+        if (-not $found) {
+            throw "Inf2Cat did not generate a declared catalog for '$($plan.inf)'."
+        }
+    }
+
+    $sorted = @($records.ToArray() | Sort-Object -Property RelativePath)
+    return [pscustomobject]@{
+        Catalogs = $sorted
+    }
+}
+
+function Assert-DriverPackageManifestRedacted {
+    param(
+        [Parameter(Mandatory = $true)] [string] $Json,
+        [string[]] $ForbiddenValues = @()
+    )
+
+    foreach ($value in @($ForbiddenValues)) {
+        if ([string]::IsNullOrWhiteSpace($value)) {
+            continue
+        }
+        $escaped = $value.Replace('\', '\\')
+        if ($Json.IndexOf($value, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -or
+            $Json.IndexOf($escaped, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            throw 'Manifest redaction failed: a local path, tool path, or timestamp URL was written.'
+        }
+    }
+    if ($Json -match '(?i)\b[A-Z]:[\\/]') {
+        throw 'Manifest redaction failed: an absolute drive path was written.'
+    }
+    if ($Json -match '(?i)-----BEGIN [A-Z ]*PRIVATE KEY-----') {
+        throw 'Manifest redaction failed: private-key material was written.'
+    }
+}
+
+function New-DriverPackageManifest {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $InputLeaf,
+        [Parameter(Mandatory = $true)] $SourceSnapshot,
+        [string[]] $ExcludedInfFiles = @(),
+        [string[]] $ExcludedCatalogFiles = @(),
+        [Parameter(Mandatory = $true)] [string[]] $TargetOS,
+        [Parameter(Mandatory = $true)] [string[]] $SelectedInfFiles,
+        [Parameter(Mandatory = $true)] [string[]] $CatalogFiles,
+        [Parameter(Mandatory = $true)] [string[]] $SignedSysFiles,
+        [Parameter(Mandatory = $true)] [string] $Inf2CatTime,
+        [Parameter(Mandatory = $true)] $Certificate,
+        [Parameter(Mandatory = $true)] [string] $CertificateSelection,
+        [Parameter(Mandatory = $true)] $Inf2CatTool,
+        [Parameter(Mandatory = $true)] $SignTool,
+        [bool] $TimestampEnabled,
+        [string] $TimestampDigestAlgorithm,
+        [Parameter(Mandatory = $true)] [string] $StagingRoot,
+        [Parameter(Mandatory = $true)] $VerificationResult,
+        [Parameter(Mandatory = $true)] [object[]] $Operations,
+        [Parameter(Mandatory = $true)] [object[]] $SignedFileRecords
+    )
+
+    $outputFiles = @(Get-ChildItem -LiteralPath $StagingRoot -Recurse -File -Force -ErrorAction Stop)
+    $outputSnapshot = Get-DriverPackageSourceSnapshot -InputPath $StagingRoot -Files $outputFiles
+
+    $fileEntries = [System.Collections.Generic.List[object]]::new()
+    foreach ($file in $outputFiles) {
+        $relative = Get-DriverPackageRelativePath -Root $StagingRoot -FullName $file.FullName
+        $role = 'payload'
+        if ($SelectedInfFiles -contains $relative) {
+            $role = 'selected_inf'
+        } elseif ($file.Extension -ieq '.sys') {
+            $role = 'payload_sys'
+        } elseif ($file.Extension -ieq '.cat') {
+            $role = 'catalog'
+        }
+        $hash = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256 -ErrorAction Stop).Hash.ToUpperInvariant()
+        $fileEntries.Add([pscustomobject]@{
+            Path = $relative
+            Length = [int64]$file.Length
+            Sha256 = $hash
+            Role = $role
+        })
+    }
+    $paths = @($fileEntries | ForEach-Object { $_.Path })
+    if ($paths.Count -gt 1) {
+        [Array]::Sort($paths, [System.StringComparer]::Ordinal)
+    }
+    $byPath = [System.Collections.Hashtable]::new([System.StringComparer]::Ordinal)
+    foreach ($entry in $fileEntries) {
+        $byPath[$entry.Path] = $entry
+    }
+    $fileRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($path in $paths) {
+        $entry = $byPath[$path]
+        $fileRecords.Add([pscustomobject]@{
+            path = $entry.Path
+            size = [int64]$entry.Length
+            sha256 = $entry.Sha256
+            role = $entry.Role
+        })
+    }
+
+    $verificationStatus = [string](Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'verification_status' -Default 'unknown')
+    $verificationSignatureValid = [bool](Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'signature_valid' -Default $false)
+    $verificationPolicyTrust = [string](Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'policy_trust' -Default 'unknown')
+    $verificationExitCode = [int](Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'exit_code' -Default 4)
+    $checks = Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'checks' -Default $null
+    $signersValue = Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'signers' -Default $null
+    $signers = @(ConvertTo-DriverPackageObjectArray -Value $signersValue)
+    $signerConsistent = [bool](Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'signer_consistent' -Default $false)
+    $verificationTools = Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'tools' -Default $null
+    $verificationMessages = Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'messages' -Default $null
+    $verificationPackage = Get-DriverPackageObjectProperty -Object $VerificationResult -Name 'package' -Default $null
+
+    $embeddedObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $checks -Name 'embedded_signatures' -Default @()))
+    $catalogSignatureObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $checks -Name 'catalog_signatures' -Default @()))
+    $authenticodeObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $checks -Name 'authenticode' -Default @()))
+    $bindingObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $checks -Name 'catalog_bindings' -Default @()))
+    $signToolChecks = Get-DriverPackageObjectProperty -Object $checks -Name 'signtool' -Default $null
+    $kpObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $signToolChecks -Name 'kp' -Default @()))
+    $paObservations = @(ConvertTo-DriverPackageObjectArray -Value (
+        Get-DriverPackageObjectProperty -Object $signToolChecks -Name 'pa' -Default @()))
+
+    $signatureRecords = [System.Collections.Generic.List[object]]::new()
+    foreach ($signedFile in $SignedFileRecords) {
+        $path = [string](Get-DriverPackageObjectProperty -Object $signedFile -Name 'path' -Default '')
+        $kind = [string](Get-DriverPackageObjectProperty -Object $signedFile -Name 'kind' -Default '')
+        if ([string]::IsNullOrWhiteSpace($path)) {
+            continue
+        }
+
+        $wvt = $null
+        if ($kind -eq 'embedded') {
+            $wvt = Select-DriverPackageRecord -Items $embeddedObservations -Property 'file' -Value $path
+        } else {
+            $wvt = Select-DriverPackageRecord -Items $catalogSignatureObservations -Property 'catalog' -Value $path
+        }
+        $gas = Select-DriverPackageRecord -Items $authenticodeObservations -Property 'file' -Value $path
+
+        $hresult = Get-DriverPackageObjectProperty -Object $wvt -Name 'hresult' -Default $null
+        $classification = [string](Get-DriverPackageObjectProperty -Object $wvt -Name 'classification' -Default 'unknown')
+        $authenticodeStatus = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'status' -Default 'Unknown')
+        $signatureType = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signature_type' -Default 'None')
+        $signerSubject = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signer_subject' -Default '')
+        $signerThumbprint = [string](Get-DriverPackageObjectProperty -Object $gas -Name 'signer_thumbprint' -Default '')
+        $timestamped = [bool](Get-DriverPackageObjectProperty -Object $gas -Name 'timestamped' -Default $false)
+        if ([string]::IsNullOrWhiteSpace($signerSubject)) {
+            $signerSubject = [string]$Certificate.Subject
+        }
+        if ([string]::IsNullOrWhiteSpace($signerThumbprint)) {
+            $signerThumbprint = [string]$Certificate.Thumbprint
+        }
+
+        $bindingCatalogs = [System.Collections.Generic.List[string]]::new()
+        foreach ($binding in $bindingObservations) {
+            $bindingValid = [bool](Get-DriverPackageObjectProperty -Object $binding -Name 'binding_valid' -Default $false)
+            if (-not $bindingValid) {
+                continue
+            }
+            if ($kind -eq 'embedded') {
+                $bindingFile = [string](Get-DriverPackageObjectProperty -Object $binding -Name 'file' -Default '')
+                $bindingCatalog = [string](Get-DriverPackageObjectProperty -Object $binding -Name 'catalog' -Default '')
+                if ($bindingFile -eq $path -and
+                    -not [string]::IsNullOrWhiteSpace($bindingCatalog) -and
+                    -not $bindingCatalogs.Contains($bindingCatalog)) {
+                    $bindingCatalogs.Add($bindingCatalog)
+                }
+            } else {
+                $bindingCatalog = [string](Get-DriverPackageObjectProperty -Object $binding -Name 'catalog' -Default '')
+                $bindingFile = [string](Get-DriverPackageObjectProperty -Object $binding -Name 'file' -Default '')
+                if ($bindingCatalog -eq $path -and
+                    -not [string]::IsNullOrWhiteSpace($bindingFile) -and
+                    -not $bindingCatalogs.Contains($bindingFile)) {
+                    $bindingCatalogs.Add($bindingFile)
+                }
+            }
+        }
+
+        $cryptographicValid = (@('trusted', 'untrusted') -contains $classification) -and
+            (@('HashMismatch', 'NotSigned', 'NotSupportedFileFormat', 'Incompatible') -notcontains $authenticodeStatus)
+
+        $signatureRecords.Add([pscustomobject]@{
+            path = $path
+            kind = $kind
+            signer_subject = $signerSubject
+            signer_thumbprint = $signerThumbprint
+            wintrust_hresult = $hresult
+            wintrust_classification = $classification
+            authenticode_status = $authenticodeStatus
+            signature_type = $signatureType
+            cryptographic_valid = [bool]$cryptographicValid
+            timestamped = [bool]$timestamped
+            catalog_bindings = [string[]]$bindingCatalogs.ToArray()
+        })
+    }
+
+    $operationRecords = [System.Collections.Generic.List[object]]::new()
+    $sequence = 0
+    foreach ($operation in $Operations) {
+        $sequence++
+        $target = Get-DriverPackageObjectProperty -Object $operation -Name 'target' -Default $null
+        $diagnostic = Get-DriverPackageObjectProperty -Object $operation -Name 'diagnostic' -Default $null
+        $operationRecords.Add([pscustomobject]@{
+            sequence = $sequence
+            operation = [string](Get-DriverPackageObjectProperty -Object $operation -Name 'operation' -Default '')
+            tool = [string](Get-DriverPackageObjectProperty -Object $operation -Name 'tool' -Default '')
+            target = if ($null -eq $target) { $null } else { [string]$target }
+            exit_code = [int](Get-DriverPackageObjectProperty -Object $operation -Name 'exit_code' -Default -1)
+            succeeded = [bool](Get-DriverPackageObjectProperty -Object $operation -Name 'succeeded' -Default $false)
+            diagnostic = if ($null -eq $diagnostic) { $null } else { [string]$diagnostic }
+        })
+    }
+    $sequence++
+    $operationRecords.Add([pscustomobject]@{
+        sequence = $sequence
+        operation = 'verify_staged_package'
+        tool = 'Test-DriverPackageSignature.ps1'
+        target = $null
+        exit_code = $verificationExitCode
+        succeeded = $verificationSignatureValid
+        diagnostic = $null
+    })
+    foreach ($observation in $kpObservations) {
+        $sequence++
+        $observationExit = [int](Get-DriverPackageObjectProperty -Object $observation -Name 'exit_code' -Default -1)
+        $operationRecords.Add([pscustomobject]@{
+            sequence = $sequence
+            operation = 'signtool_verify_kp'
+            tool = 'signtool.exe'
+            target = [string](Get-DriverPackageObjectProperty -Object $observation -Name 'file' -Default '')
+            exit_code = $observationExit
+            succeeded = ($observationExit -eq 0)
+            diagnostic = $null
+        })
+    }
+    foreach ($observation in $paObservations) {
+        $sequence++
+        $observationExit = [int](Get-DriverPackageObjectProperty -Object $observation -Name 'exit_code' -Default -1)
+        $operationRecords.Add([pscustomobject]@{
+            sequence = $sequence
+            operation = 'signtool_verify_pa'
+            tool = 'signtool.exe'
+            target = [string](Get-DriverPackageObjectProperty -Object $observation -Name 'file' -Default '')
+            exit_code = $observationExit
+            succeeded = ($observationExit -eq 0)
+            diagnostic = $null
+        })
+    }
+
+    return [pscustomobject]@{
+        schema_version = 1
+        artifact_kind = 'test_signed_driver_package'
+        script_version = $script:DriverPackageScriptVersion
+        created_utc = [DateTime]::UtcNow.ToString('o')
+        exit_code = 0
+        source = [pscustomobject]@{
+            input_leaf = $InputLeaf
+            file_count = [int]$SourceSnapshot.FileCount
+            tree_sha256 = [string]$SourceSnapshot.TreeSha256
+            tree_hash_algorithm = [string]$SourceSnapshot.TreeHashAlgorithm
+            excluded_inf_files = [string[]]$ExcludedInfFiles
+            excluded_catalog_files = [string[]]$ExcludedCatalogFiles
+        }
+        output = [pscustomobject]@{
+            file_count = [int]$outputSnapshot.FileCount
+            tree_sha256 = [string]$outputSnapshot.TreeSha256
+            tree_hash_algorithm = [string]$outputSnapshot.TreeHashAlgorithm
+        }
+        selection = [pscustomobject]@{
+            target_os = [string[]]$TargetOS
+            inf_files = [string[]]$SelectedInfFiles
+            catalog_files = [string[]]$CatalogFiles
+            signed_sys_files = [string[]]$SignedSysFiles
+            inf2cat_time = $Inf2CatTime
+        }
+        signer = [pscustomobject]@{
+            subject = [string]$Certificate.Subject
+            thumbprint = [string]$Certificate.Thumbprint
+            store = 'CurrentUser\My'
+            selection = $CertificateSelection
+            not_before_utc = $Certificate.NotBefore.ToUniversalTime().ToString('o')
+            not_after_utc = $Certificate.NotAfter.ToUniversalTime().ToString('o')
+        }
+        tools = [pscustomobject]@{
+            inf2cat = [pscustomobject]@{
+                name = [string]$Inf2CatTool.Name
+                version = [string]$Inf2CatTool.Version
+                discovery = [string]$Inf2CatTool.Discovery
+            }
+            signtool = [pscustomobject]@{
+                name = [string]$SignTool.Name
+                version = [string]$SignTool.Version
+                discovery = [string]$SignTool.Discovery
+            }
+        }
+        timestamp = [pscustomobject]@{
+            enabled = [bool]$TimestampEnabled
+            digest_algorithm = if ($TimestampEnabled) { [string]$TimestampDigestAlgorithm } else { $null }
+            url_recorded = $false
+        }
+        files = [object[]]$fileRecords.ToArray()
+        signatures = [object[]]$signatureRecords.ToArray()
+        operations = [object[]]$operationRecords.ToArray()
+        verification = [pscustomobject]@{
+            verification_status = $verificationStatus
+            signature_valid = $verificationSignatureValid
+            policy_trust = $verificationPolicyTrust
+            exit_code = $verificationExitCode
+            checks = $checks
+            signers = [object[]]$signers
+            signer_consistent = $signerConsistent
+            tools = $verificationTools
+            messages = $verificationMessages
+            package = $verificationPackage
+        }
+        redaction = [pscustomobject]@{
+            contains_signer_identity = $true
+            publication = 'redact_signer_before_publishing'
+            excluded_data = [string[]]@(
+                'private_keys',
+                'key_containers',
+                'key_providers',
+                'pfx_paths',
+                'passwords',
+                'pins',
+                'certificate_blobs',
+                'certificate_serial_numbers',
+                'user_names',
+                'machine_names',
+                'absolute_paths',
+                'raw_command_lines',
+                'environment_values',
+                'timestamp_urls',
+                'unsanitized_tool_output'
+            )
+        }
+    }
+}
+
+function Write-DriverPackageManifest {
+    param(
+        [Parameter(Mandatory = $true)] $Manifest,
+        [Parameter(Mandatory = $true)] [string] $StagingRoot,
+        [string[]] $ForbiddenValues = @()
+    )
+
+    $json = ConvertTo-Json -InputObject $Manifest -Depth 10
+    Assert-DriverPackageManifestRedacted -Json $json -ForbiddenValues $ForbiddenValues
+    $path = Join-Path -Path $StagingRoot -ChildPath $script:DriverPackageManifestName
+    [System.IO.File]::WriteAllText($path, $json, [System.Text.UTF8Encoding]::new($false))
+    return $path
+}
+
+# BEGIN VERIFY-ONLY HELPER
+# This region is intentionally mutation-free and is pinned by the local purity
+# test. It only resolves and invokes the literal sibling verifier.
+function Invoke-DriverPackageVerification {
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)] [string] $PackageDirectory,
+        [string[]] $Inf,
+        [string] $SignToolPath,
+        [string] $ExpectedCertificateThumbprint
+    )
+
+    $verifierPath = Join-Path -Path $PSScriptRoot -ChildPath 'Test-DriverPackageSignature.ps1' -ErrorAction Stop
+    if (-not (Test-Path -LiteralPath $verifierPath -PathType Leaf -ErrorAction Stop)) {
+        throw 'The sibling Test-DriverPackageSignature.ps1 was not found.'
+    }
+
+    # Hashtable splatting binds by name. Optional keys are omitted entirely
+    # when empty; an empty explicit -SignToolPath would be a hard verifier
+    # error, and an empty -Inf/-ExpectedCertificateThumbprint is not valid.
+    # Hashtable addition merges keys without member/index assignment, which
+    # keeps this verify-only region inside the purity pin.
+    $verifierArguments = @{
+        PackageDirectory = $PackageDirectory
+        PassThru = $true
+    }
+    if ($null -ne $Inf -and $Inf.Count -gt 0) {
+        $verifierArguments = $verifierArguments + @{ Inf = $Inf }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($SignToolPath)) {
+        $verifierArguments = $verifierArguments + @{ SignToolPath = $SignToolPath }
+    }
+    if (-not [string]::IsNullOrWhiteSpace($ExpectedCertificateThumbprint)) {
+        $verifierArguments = $verifierArguments + @{
+            ExpectedCertificateThumbprint = $ExpectedCertificateThumbprint
+        }
+    }
+
+    $result = & $verifierPath @verifierArguments
+    return $result
+}
+# END VERIFY-ONLY HELPER
 
 function Invoke-DriverPackageSign {
     [CmdletBinding(SupportsShouldProcess = $true, ConfirmImpact = 'Medium')]
@@ -1117,12 +2000,32 @@ function Invoke-DriverPackageSign {
     if ([string]::IsNullOrEmpty($outputParent) -or -not [System.IO.Directory]::Exists($outputParent)) {
         throw 'The parent directory of OutputDirectory must already exist.'
     }
+    $outputAncestor = $outputParent
+    while (-not [string]::IsNullOrEmpty($outputAncestor)) {
+        $ancestorItem = Get-Item -LiteralPath $outputAncestor -Force -ErrorAction Stop
+        if (($ancestorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) {
+            throw 'OutputDirectory must not be under a reparse point (junction or symbolic link).'
+        }
+        $outputAncestor = [System.IO.Path]::GetDirectoryName($outputAncestor)
+    }
+    $resolvedOutputParent = @(Resolve-Path -LiteralPath $outputParent -ErrorAction Stop)
+    if ($resolvedOutputParent.Count -ne 1 -or $resolvedOutputParent[0].Provider.Name -ne 'FileSystem') {
+        throw 'OutputDirectory must be a filesystem path.'
+    }
+    $resolvedOutputParentPath = ConvertTo-DriverPackageNormalizedPath -Path $resolvedOutputParent[0].ProviderPath
+    if (Test-DriverPackagePathWithin -Parent $inputPath -Child $resolvedOutputParentPath) {
+        throw 'OutputDirectory must not be inside InputDirectory. Choose a new output directory outside the source tree.'
+    }
 
     # Step 4: resolve selected root INF(s).
     $selectedInfs = Resolve-DriverPackageInfSelection -InputPath $inputPath -Inf $Inf
 
-    # Step 5 (sibling verifier resolution) belongs to the later Verify/signing
-    # commits; this contract has no post-sign verification path.
+    # Step 5: resolve the sibling verifier before any mutation. Signing always
+    # uses the sibling public script; there is no in-script fallback verifier.
+    $verifierPath = Join-Path -Path $PSScriptRoot -ChildPath 'Test-DriverPackageSignature.ps1'
+    if (-not (Test-Path -LiteralPath $verifierPath -PathType Leaf -ErrorAction Stop)) {
+        throw 'The sibling Test-DriverPackageSignature.ps1 is required for post-sign verification.'
+    }
 
     # Step 6: discover and validate both WDK tools before any mutation.
     $inf2cat = Resolve-DriverPackageTool -ToolName Inf2Cat -ExplicitPath $Inf2CatPath
@@ -1134,7 +2037,8 @@ function Invoke-DriverPackageSign {
     $certificate = $certificateSelection.Certificate
 
     # Step 8: conservative INF preflight and package payload requirement.
-    $sysInSource = @(Get-ChildItem -LiteralPath $inputPath -Recurse -Force -File -Filter '*.sys' -ErrorAction Stop)
+    $sysInSource = @(Get-ChildItem -LiteralPath $inputPath -Recurse -Force -File -Filter '*.sys' -ErrorAction Stop |
+        Where-Object -FilterScript { $_.Extension -ieq '.sys' } -ErrorAction Stop)
     if ($sysInSource.Count -eq 0) {
         throw 'The package must contain at least one .sys file.'
     }
@@ -1182,6 +2086,12 @@ function Invoke-DriverPackageSign {
     # Step 9: enumerate source, reject reparse points, require unsigned .sys
     # files and never reuse a source catalog.
     $sourceFiles = @(Get-DriverPackageSourceFiles -InputPath $inputPath)
+    $reservedManifest = @($sourceFiles | Where-Object {
+        (Get-DriverPackageRelativePath -Root $inputPath -FullName $_.FullName) -ieq $script:DriverPackageManifestName
+    })
+    if ($reservedManifest.Count -gt 0) {
+        throw "The source contains the reserved manifest file '$script:DriverPackageManifestName'. Remove it before signing."
+    }
     $sysFiles = @($sourceFiles | Where-Object { $_.Extension -ieq '.sys' })
     if ($sysFiles.Count -eq 0) {
         throw 'The package must contain at least one .sys file.'
@@ -1312,8 +2222,8 @@ function Invoke-DriverPackageSign {
         script_version = $script:DriverPackageScriptVersion
         mode = 'whatif_plan'
         exit_code = 0
-        signing_implemented = $false
-        not_implemented_reason = $script:DriverPackageSigningNotImplementedMessage
+        signing_implemented = $true
+        manifest_name = $script:DriverPackageManifestName
         source = $sourcePlan
         selection = $selectionPlan
         certificate = $certificatePlan
@@ -1324,8 +2234,7 @@ function Invoke-DriverPackageSign {
     }
 
     # Step 11: -WhatIf returns the plan without prompting. Normal mode follows
-    # the standard confirmation order, then stops at the explicit
-    # not-yet-implemented refusal; no staging or other mutation exists here.
+    # the standard confirmation order before the first mutation.
     if ($WhatIfPreference) {
         return $plan
     }
@@ -1337,12 +2246,217 @@ function Invoke-DriverPackageSign {
             -Action 'Sign with this test identity' -Target $outputPath)) {
         return $null
     }
-    throw $script:DriverPackageSigningNotImplementedMessage
+
+    # Step 12: all mutation happens in a unique sibling staging directory.
+    $outputParent = [System.IO.Path]::GetDirectoryName($outputPath)
+    $stagingRoot = New-DriverPackageStagingDirectory -OutputParent $outputParent
+    $stagingActive = $true
+    $cleanupAttempted = $false
+    $retainStaging = $false
+    $retainStagingReason = ''
+    $operations = [System.Collections.Generic.List[object]]::new()
+
+    try {
+        $copyList = @($selectedInfFiles) + @($payloadFiles)
+        $copiedFiles = @(Copy-DriverPackageSelectedFile -InputRoot $inputPath `
+            -StagingRoot $stagingRoot -RelativePaths $copyList)
+        Assert-DriverPackageCopiedFile -CopiedFiles $copiedFiles -PlannedHashes $snapshot.Hashes
+
+        # Step 13: embed first, catalog second.
+        foreach ($relative in $sysToSign) {
+            $target = Join-Path -Path $stagingRoot -ChildPath ($relative -replace '/', '\')
+            $signResult = Invoke-DriverPackageSignTool -ToolPath $signTool.Path `
+                -FilePath $target -CertificateThumbprint $certificate.Thumbprint `
+                -TimestampUrl $TimestampUrl -TimestampDigestAlgorithm $timestampAlgorithm
+            $operations.Add([pscustomobject]@{
+                operation = 'embed_sign_sys'
+                tool = 'signtool.exe'
+                target = $relative
+                exit_code = [int]$signResult.exit_code
+                succeeded = [bool]$signResult.succeeded
+                diagnostic = $null
+            })
+            if (-not $signResult.succeeded) {
+                $diagnostic = ConvertTo-DriverPackageSafeDiagnostic -Text ([string]$signResult.output) `
+                    -LocalRoots @($inputPath, $outputPath, $stagingRoot) `
+                    -ToolPaths @($signTool.Path) -TimestampUrl $TimestampUrl
+                throw "signtool failed to embed-sign '$relative' (exit $($signResult.exit_code)). $diagnostic"
+            }
+            if ($timestampEnabled -and -not (Test-DriverPackageTimestampApplied -Path $target)) {
+                throw "The requested RFC 3161 timestamp is missing from '$relative'. No output was published."
+            }
+        }
+
+        $inf2catResult = Invoke-DriverPackageInf2Cat -ToolPath $inf2cat.Path `
+            -StagingRoot $stagingRoot -TargetOS $osTokens -Inf2CatTime $Inf2CatTime
+        $operations.Add([pscustomobject]@{
+            operation = 'run_inf2cat'
+            tool = 'Inf2Cat.exe'
+            target = $null
+            exit_code = [int]$inf2catResult.exit_code
+            succeeded = [bool]$inf2catResult.succeeded
+            diagnostic = $null
+        })
+        if (-not $inf2catResult.succeeded) {
+            $diagnostic = ConvertTo-DriverPackageSafeDiagnostic -Text ([string]$inf2catResult.output) `
+                -LocalRoots @($inputPath, $outputPath, $stagingRoot) `
+                -ToolPaths @($inf2cat.Path) -TimestampUrl $TimestampUrl
+            throw "Inf2Cat failed (exit $($inf2catResult.exit_code)). The staged package is incomplete or invalid; fix the build/staging directory and rerun to a new output. $diagnostic"
+        }
+
+        $catalogValidation = Assert-DriverPackageGeneratedCatalog -StagingRoot $stagingRoot `
+            -CatalogPlan $catalogPlan.ToArray()
+        $catalogRecords = @($catalogValidation.Catalogs)
+        $catalogFiles = @($catalogRecords | ForEach-Object { $_.RelativePath })
+        if ($catalogFiles.Count -gt 1) {
+            [Array]::Sort($catalogFiles, [System.StringComparer]::Ordinal)
+        }
+
+        foreach ($catalog in $catalogRecords) {
+            $signResult = Invoke-DriverPackageSignTool -ToolPath $signTool.Path `
+                -FilePath $catalog.FullName -CertificateThumbprint $certificate.Thumbprint `
+                -TimestampUrl $TimestampUrl -TimestampDigestAlgorithm $timestampAlgorithm
+            $operations.Add([pscustomobject]@{
+                operation = 'sign_catalog'
+                tool = 'signtool.exe'
+                target = $catalog.RelativePath
+                exit_code = [int]$signResult.exit_code
+                succeeded = [bool]$signResult.succeeded
+                diagnostic = $null
+            })
+            if (-not $signResult.succeeded) {
+                $diagnostic = ConvertTo-DriverPackageSafeDiagnostic -Text ([string]$signResult.output) `
+                    -LocalRoots @($inputPath, $outputPath, $stagingRoot) `
+                    -ToolPaths @($signTool.Path) -TimestampUrl $TimestampUrl
+                throw "signtool failed to sign catalog '$($catalog.RelativePath)' (exit $($signResult.exit_code)). $diagnostic"
+            }
+            if ($timestampEnabled -and -not (Test-DriverPackageTimestampApplied -Path $catalog.FullName)) {
+                throw "The requested RFC 3161 timestamp is missing from catalog '$($catalog.RelativePath)'. No output was published."
+            }
+        }
+
+        $verificationResult = Invoke-DriverPackageVerification -PackageDirectory $stagingRoot `
+            -Inf $selectedInfFiles -SignToolPath $signTool.Path `
+            -ExpectedCertificateThumbprint $certificate.Thumbprint
+        if ($null -eq $verificationResult) {
+            throw 'Post-sign verification failed with an operational error (exit 4). No output was published.'
+        }
+        $verificationStatus = [string](Get-DriverPackageObjectProperty -Object $verificationResult `
+            -Name 'verification_status' -Default 'unknown')
+        $signatureValid = [bool](Get-DriverPackageObjectProperty -Object $verificationResult `
+            -Name 'signature_valid' -Default $false)
+
+        # Step 14: publish only when the verifier proved signature_valid.
+        # valid_untrusted and publishable incomplete results are published with
+        # a warning and retain their exact nested status in the manifest.
+        if (-not $signatureValid) {
+            $cleanupAttempted = $true
+            try {
+                [System.IO.Directory]::Delete($stagingRoot, $true)
+            } catch {
+                throw "Post-sign verification did not establish a valid package signature. Staging was left behind at '$stagingRoot' because cleanup could not complete. Resolve the file lock and rerun to a new output directory; no retry was attempted."
+            }
+            $stagingActive = $false
+            return $verificationResult
+        }
+
+        if ($verificationStatus -eq 'valid_untrusted') {
+            Write-Warning 'The package signature is cryptographically valid, but the signing identity is not trusted by this machine. The package will be published; this is not target readiness.'
+        } elseif ($verificationStatus -eq 'incomplete') {
+            Write-Warning 'Post-sign verification is incomplete, but all cryptographic/binding checks completed. The package will be published with the exact nested status; this is not target readiness.'
+        }
+
+        $signedFileRecords = [System.Collections.Generic.List[object]]::new()
+        foreach ($relative in $sysToSign) {
+            $signedFileRecords.Add([pscustomobject]@{
+                path = $relative
+                kind = 'embedded'
+            })
+        }
+        foreach ($catalog in $catalogRecords) {
+            $signedFileRecords.Add([pscustomobject]@{
+                path = $catalog.RelativePath
+                kind = 'catalog'
+            })
+        }
+
+        $manifest = New-DriverPackageManifest -InputLeaf (Split-Path -Leaf $inputPath) `
+            -SourceSnapshot $snapshot -ExcludedInfFiles $excludedInfFiles `
+            -ExcludedCatalogFiles $excludedCatalogFiles -TargetOS $osTokens `
+            -SelectedInfFiles $selectedInfFiles -CatalogFiles $catalogFiles `
+            -SignedSysFiles $sysToSign -Inf2CatTime $Inf2CatTime `
+            -Certificate $certificate -CertificateSelection $certificateSelection.Selection `
+            -Inf2CatTool $inf2cat -SignTool $signTool `
+            -TimestampEnabled $timestampEnabled -TimestampDigestAlgorithm $timestampAlgorithm `
+            -StagingRoot $stagingRoot -VerificationResult $verificationResult `
+            -Operations $operations.ToArray() -SignedFileRecords $signedFileRecords.ToArray()
+
+        $null = Write-DriverPackageManifest -Manifest $manifest -StagingRoot $stagingRoot `
+            -ForbiddenValues @($inputPath, $outputPath, $stagingRoot,
+                $inf2cat.Path, $signTool.Path, $TimestampUrl)
+
+        # The source must still match the planned snapshot immediately before
+        # the no-replace publish. There is no in-place or unchanged_after mode.
+        $currentSourceFiles = @(Get-DriverPackageSourceFiles -InputPath $inputPath)
+        $currentSnapshot = Get-DriverPackageSourceSnapshot -InputPath $inputPath -Files $currentSourceFiles
+        if ($currentSnapshot.FileCount -ne $snapshot.FileCount -or
+            $currentSnapshot.TreeSha256 -ne $snapshot.TreeSha256) {
+            $retainStaging = $true
+            $retainStagingReason = 'source_change'
+            throw 'The source package changed after planning. Rebuild/re-stage the package and rerun to a new output directory; no output was published.'
+        }
+
+        # Step 15: no-replace publish, then return the manifest object.
+        try {
+            [System.IO.Directory]::Move($stagingRoot, $outputPath)
+        } catch {
+            $retainStaging = $true
+            $retainStagingReason = 'publish'
+            throw "The output directory could not be published without replacement. An output that appeared after planning is never overwritten. $($_.Exception.Message)"
+        }
+        $stagingActive = $false
+        return $manifest
+    } catch {
+        if ($stagingActive -and -not $cleanupAttempted) {
+            $existingStaging = Test-Path -LiteralPath $stagingRoot -ErrorAction SilentlyContinue
+            if ($existingStaging) {
+                if ($retainStaging) {
+                    if ($retainStagingReason -eq 'source_change') {
+                        throw "The source package changed after planning. The completed staging package was left behind at '$stagingRoot' for operator inspection; rebuild/re-stage the source and sign to a new output directory. No output was published."
+                    }
+                    throw "The output directory could not be published without replacement. The completed staging package was left behind at '$stagingRoot' for operator inspection/recovery. Resolve the lock or output collision, then move the retained directory manually or rerun to a new output; no retry was attempted. No output was published."
+                }
+                try {
+                    [System.IO.Directory]::Delete($stagingRoot, $true)
+                } catch {
+                    throw "Sign-DriverPackage: $($_.Exception.Message) Staging was left behind at '$stagingRoot' because cleanup or publication could not complete. Resolve the file lock and rerun to a new output directory; no retry was attempted."
+                }
+            }
+        }
+        throw
+    }
 }
 
-# Entry point. Dot-sourcing loads the functions without executing the contract.
+# Entry point. Dot-sourcing loads the functions without executing signing.
 if ($MyInvocation.InvocationName -ne '.') {
     try {
+        if ($PSCmdlet.ParameterSetName -eq 'VerifyOnly') {
+            $verifyResult = Invoke-DriverPackageVerification -PackageDirectory $OutputDirectory `
+                -Inf $Inf -SignToolPath $SignToolPath `
+                -ExpectedCertificateThumbprint $ExpectedCertificateThumbprint
+            if ($null -eq $verifyResult) {
+                throw 'Driver package verification failed with an operational error (exit 4).'
+            }
+            $verifyResult
+            if ($PassThru) {
+                return
+            }
+            if ($null -ne ($verifyResult.PSObject.Properties['exit_code'])) {
+                exit ([int]$verifyResult.exit_code)
+            }
+            exit 0
+        }
+
         $result = Invoke-DriverPackageSign -InputDirectory $InputDirectory `
             -OutputDirectory $OutputDirectory -Inf $Inf -TargetOS $TargetOS `
             -CertificateThumbprint $CertificateThumbprint -Inf2CatPath $Inf2CatPath `
@@ -1362,6 +2476,11 @@ if ($MyInvocation.InvocationName -ne '.') {
         exit 0
     } catch {
         [Console]::Error.WriteLine("Sign-DriverPackage: $($_.Exception.Message)")
+        if ($PassThru) {
+            # In-process callers must receive a terminating error so their
+            # own cleanup runs. Standalone invocation keeps exit 4.
+            throw
+        }
         exit 4
     }
 }
